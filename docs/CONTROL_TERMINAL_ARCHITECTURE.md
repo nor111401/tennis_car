@@ -144,6 +144,7 @@ MANUAL 转 AUTO：
   "ballY": 0.61,
   "ballWidth": 0.12,
   "ballHeight": 0.12,
+  "videoInferenceRegion": { "x": 0.125, "y": 0, "width": 0.75, "height": 1 },
   "searchPhase": "TRACKING",
   "cameraFps": 39.2,
   "inferenceMs": 18,
@@ -153,16 +154,33 @@ MANUAL 转 AUTO：
 }
 ```
 
-坐标和尺寸均按0～1归一化。视频和遥测后续都应加入采集时间戳与帧编号，以正确同步
+`ballX/Y/Width/Height`仍按中央方形识别区域0～1归一化，不改变运动控制、面积判断或
+80%捡球入口。网关视频保留数字变焦后的完整矩形画面，默认960×720缩为640×480。
+新增可选`videoInferenceRegion`描述方形识别区域在视频中的归一化左上角和宽高；
+网页先映射识别区域，再计算居中`object-fit:cover`的缩放/裁切偏移（负偏移代表被裁边缘），
+以铺满视频框；仅网页显示裁切，不改变识别与控制几何。字段缺失/null代表旧方形视频，
+按整个视频映射。区域按实际帧尺寸计算，不硬编码4:3，兼容竖幅、方形和数字变焦取整。
+新增侧边视野不参与识别，视频保留当前帧原有黄/红/蓝中心点及诊断文字。
+视频和遥测后续都应加入采集时间戳与帧编号，以正确同步
 识别框和画面。
+
+2026-10-18新增可选收球红外遥测（已部署并在本车启用，空闲在线检查通过），兼容现有协议版本：
+`pickupSensorEnabled`（bool）、`pickupSensorPin`（默认BCM4）、`pickupSensorOnline`（bool）、
+`pickupSensorLevel`（0/1/null）、`pickupSensorError`（string/null）、`pickupResult`（string）。
+结果有DISABLED/IDLE/WAITING/SETTLING/COLLECTED/TIMEOUT/SENSOR_ERROR/CANCELLED；启动高阻塞
+体现在`searchPhase=PICKUP SENSOR_BLOCKED`，不会算成功。没有这些字段的旧终端仍可工作，
+当前终端尚无专用红外卡片。新高事件只能结束当前收集，不能申请控制权或恢复运动；
+异常/超时使AUTO/MANUAL进入PAUSED，急停不被覆盖。关闭功能保持旧固定时长行为。
+红外确认后先发布SETTLING并延续750ms，再发布COLLECTED/结束收集；后续信号不刷新
+期限。延续期间故障、急停、暂停等仍可取消，5秒总超时不会被延长。底盘已停车不重启。
 
 ## 7. 第一版实现与待办
 
 `control_terminal/` 已包含可运行 PWA、控制/视频 WebSocket 客户端、按住式控制、心跳、
 急停界面和协议测试。`robot_gateway/` 已包含 FastAPI WebSocket入口、共享
 摄像头与识别运行时、单槽JPEG视频、控制租约、模式仲裁、600ms心跳看门狗、急停锁存、
-遥测发布和 `MotorController` 仲裁。当前部署设置 `TENNIS_MOTOR_ENABLE=1`，但服务仍以
-`AUTO` 启动并直接使用识别结果追球；终端取得控制权后可切换为 MANUAL 或 PAUSED。
+遥测发布和 `MotorController` 仲裁。当前部署设置 `TENNIS_MOTOR_ENABLE=1`，本车持久
+覆盖使服务以`PAUSED`启动；人工取得控制权后才能选择AUTO追球或MANUAL驾驶。
 
 追踪/捡球作业模式独立于 AUTO/MANUAL/PAUSED 驾驶模式：默认 TRACKING 将 BCM17 拉低，PICKUP
 将其拉高；BCM17（物理排针11）避开 UART BCM14/15（物理排针8/10）。网关通过 Raspberry Pi

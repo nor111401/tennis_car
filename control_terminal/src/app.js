@@ -13,7 +13,8 @@ import {
 } from "./state.js";
 import { RobotTransport } from "./transport.js";
 import { RobotVideoSession } from "./video.js";
-import { getContainedMediaRect, mapNormalizedBoxToPixels } from "./overlay.js";
+import { getContainedMediaRect, getCoveredMediaRect, mapNormalizedBoxToPixels } from "./overlay.js";
+import { observeFullFrameLayout } from "./layout.js";
 
 const TOKEN_STORAGE_KEY = "tennis-gateway-token";
 const ENDPOINT_STORAGE_KEY = "tennis-endpoint";
@@ -402,7 +403,9 @@ function renderTargetBox() {
   const left = Math.max(0, Math.min(1 - width, state.ballX - width / 2));
   const top = Math.max(0, Math.min(1 - height, state.ballY - height / 2));
   const stageRect = stage.getBoundingClientRect();
-  const mediaRect = getContainedMediaRect(
+  const getMediaRect = getComputedStyle(image).objectFit === "cover"
+    ? getCoveredMediaRect : getContainedMediaRect;
+  const mediaRect = getMediaRect(
     stageRect.width,
     stageRect.height,
     image.naturalWidth || image.clientWidth,
@@ -413,8 +416,8 @@ function renderTargetBox() {
     y: top,
     width,
     height,
-  });
-  if (!mediaRect.width || !mediaRect.height) {
+  }, state.videoInferenceRegion);
+  if (!mediaRect.width || !mediaRect.height || !pixels.width || !pixels.height) {
     box.hidden = true;
     return;
   }
@@ -562,3 +565,4 @@ if ("serviceWorker" in navigator) {
 
 logEvent("终端已就绪，当前处于只读安全状态");
 render();
+observeFullFrameLayout(elements["robot-video"], renderTargetBox);

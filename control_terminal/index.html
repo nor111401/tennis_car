@@ -44,7 +44,7 @@
     <section class="video-card card">
       <div class="card-heading">
         <div>
-          <span class="eyebrow">CAMERA 01</span>
+          <span class="eyebrow">CAMERA 01 · 中央区域识别</span>
           <h1>实时视野</h1>
         </div>
         <div class="live-indicator"><span></span><b id="video-status">等待视频</b></div>
@@ -78,6 +78,7 @@
     </section>
 
     <aside class="control-column">
+      <div class="operation-column">
       <section class="card mode-card">
         <div class="section-title">
           <div><span class="eyebrow">OPERATION</span><h2>工作模式</h2></div>
@@ -109,6 +110,12 @@
         </div>
       </section>
 
+      <button id="estop-button" class="estop-button">
+        <span class="estop-icon">!</span>
+        <span><strong>紧急停车</strong><small>立即中断所有运动输出</small></span>
+      </button>
+      </div>
+
       <section class="card manual-card">
         <div class="section-title">
           <div><span class="eyebrow">MANUAL DRIVE</span><h2>人工驾驶</h2></div>
@@ -134,11 +141,6 @@
 
         <p class="control-hint">按住方向才移动，松开立即停车。支持 W/A/S/D，空格键紧急停车。</p>
       </section>
-
-      <button id="estop-button" class="estop-button">
-        <span class="estop-icon">!</span>
-        <span><strong>紧急停车</strong><small>立即中断所有运动输出</small></span>
-      </button>
 
       <dialog id="estop-reset-dialog" class="safety-dialog">
         <form method="dialog">

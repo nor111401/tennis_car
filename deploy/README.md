@@ -3,10 +3,74 @@
 网关已经接入摄像头、识别、遥测、认证视频和统一电机仲裁。基础 systemd 模板设置
 `TENNIS_MOTOR_ENABLE=1`、`TENNIS_MODE_GPIO_ENABLE=1`，并使用 BCM17（物理排针 11）作为
 追踪/捡球模式输出。基础模板的开机模式是`AUTO`；本车持久drop-in负责改为`PAUSED`。
-本车已安装该drop-in，持久超声避障关闭，整机重启后保持`PAUSED`；本次开机另有临时启用覆盖。
+本车已安装该drop-in，持久超声避障关闭，整机重启后保持`PAUSED`；2026-10-09实际进程
+也为超声0/开机PAUSED，之前单次开机超声试用已不在当前进程生效。
 不能单独安装基础模板而遗漏本车PAUSED覆盖。常驻控制端口必须启用认证。
 
+## BCM4收球红外反馈（2026-10-18已部署启用，本车保持PAUSED）
+
+最新：红外触发后的延续段已按用户要求从500ms调整为750ms（0.75秒），重复触发不续期。
+正在前进时可跨原3秒至最多约3.75秒；已停车不重新起步，5秒总保护/安全仲裁优先。
+服务PID1807、PAUSED，定向122项通过，完整197项中193通过、4项离线训练依赖跳过。
+备份：`/home/pi/tennis_backups/pickup_sensor_20261018_tail750_dBu3rW/previous.tar.gz`。
+750ms实物动作尚未测试；下面500ms历史条目已由本次更新取代。
+
+同日搜索重获修复：收集完成后实际发起搜索转向，等转向命令结束/静置边界之后的新确认、
+非过近帧，允许重新按原几何追踪或收集，即使球直接出现在下方。持续同一近球、没有
+搜索的短暂丢失、旧/无时间戳、未确认或过近帧不解除旧锁存；不降低80%入口或识别门槛。
+本次备份`/home/pi/tennis_backups/pickup_sensor_20261018_reacquire_HINCDT/previous.tar.gz`，
+服务PID2625、PAUSED；定向122项通过，完整197项中193通过、4项离线训练依赖跳过。
+红外尾段（现为750ms）/5秒总保护保留，没有自动试车；现场效果及真实球身份仍需人工验证。
+
+同日后续更新：红外确认后新增500ms延续段（`pickupResult=SETTLING`），结束才STOP并
+关闭机构。重复信号不续期，5秒总上限及全部安全仲裁仍优先。触发时正在前进才继续
+500ms，可跨原3秒至最多约3.5秒；若底盘已到期停车，不重新起步。新备份位于
+`/home/pi/tennis_backups/pickup_sensor_20261018_tail500_Ousn99/previous.tar.gz`，
+旧覆盖另存`previous-override.conf`。新服务PID2191、保持PAUSED，定向112项通过，
+完整187项中183通过、4项离线训练依赖跳过；尚未验证实物过球或500ms车轮/机构动作。
+
+用户确认电机物理断电、BCM4/物理7、输出≤3.3V和空闲低/过球高后，已在
+`10.118.160.9`安装持久覆盖
+`/etc/systemd/system/tennis-robot-gateway.service.d/zzz-pickup-sensor.conf`。
+服务MainPID=1802、PAUSED/STOP/TRACKING；输入在线、低电平、无错误，BCM17低，
+摄像头和视频正常。原文件备份：
+`/home/pi/tennis_backups/pickup_sensor_20261018_zJWlpH/previous.tar.gz`。
+树莓派针对性108项通过；完整183项中179通过、4项离线训练依赖缺失跳过，源码/测试/
+模板11文件哈希与本机一致。只验证空闲输入和只读遥测/视频，没有触发收集或实际过球。
+
+可选模板`tennis-robot-gateway-pickup-sensor.conf`启用`TENNIS_PICKUP_SENSOR_ENABLE=1`
+并保持开机PAUSED；基础服务和环境默认仍关闭，不会自动占用新GPIO。
+BCM4是物理排针7，不是物理4（5V）。用户给定空闲低，代码暂按过球高处理；模块
+须共地、DO最高3.3V，5V输出须降压；用户已确认电压/极性，但助手未仪器实测。若有1-Wire占用BCM4
+须人工解决，代码只申请下拉输入，绝不把该传感器引脚设为输出。
+
+启用后入口/识别/速度不变，新低→高稳定20ms才完成；事件锁存，禁止旧事件或启动高
+误报。收球后先延续750ms再请求STOP并恢复TRACKING，重复信号不延长。未触发时底盘
+最多前进原3秒，触发时仍在前进才改为750ms尾段，已到期停车不重新前进。机构在停车状态继续
+等反馈，独立总上限5秒；未等到反馈不算成功，超时/读取异常/0.25秒过期均退出收集并
+PAUSED。手动/暂停下持租约开启的收集也受反馈及超时约束。急停、相机异常、模式切换
+和已启用避障仍先于反馈，正常完成仍不重复拾取同一近球。
+可配置`TENNIS_PICKUP_SENSOR_PIN=4`、`TENNIS_PICKUP_SENSOR_DEBOUNCE_SECONDS=0.02`
+（0.005～0.2）、`TENNIS_PICKUP_SENSOR_TIMEOUT_SECONDS=5`（0.5～5）。5ms轮询与去抖
+会漏掉过短脉冲，需现场标定；断线低电平无法与空闲区分，须保留超时与物理急停。
+遥测为`pickupSensorEnabled/Pin/Online/Level/Error`及`pickupResult`（WAITING、SETTLING、COLLECTED、
+TIMEOUT、SENSOR_ERROR、CANCELLED等），前端目前无专用卡片。
+初始化/读取异常后采样线程退出，排除故障后需重启服务；过期读数即使恢复，已故障
+暂停的模式也不会自动恢复AUTO，须人工重新选择。
+Pi环境需已有`lgpio`（与超声相同）；关闭功能时不导入硬件库。部署前应断开电机物理
+电源验证电压/极性/脉宽，确认PAUSED并备份后再停服同步`pickup_sensor.py`、`runtime.py`、
+`core.py`及`zmotord_uart.py`。本轮已完成部署和空闲在线检查，实际过球/位移/入料待现场
+验证；不要把软件通过测试当作硬件验收。直接运行`tennis_ball_rpi.py`仍为旧时长模式；
+下面固定3秒说明仅对应未启用反馈路径，不代表本车当前机构的结束条件。
+
 ## 已完成
+
+2026-10-09视频改动：网关保留数字变焦后的完整矩形画面，默认采集960×720、JPEG640×480。
+识别仍为中央720×720，控制坐标和捡球阈值不变；新增`videoInferenceRegion`仅用于终端
+叠加坐标。部署须同时同步`robot_gateway/core.py`、`runtime.py`及新增`video_geometry.py`，
+终端更新`src/overlay.js`、`src/app.js`、`src/state.js`、`console-light.css`与PWA缓存v14。
+先核对PAUSED及有效开机PAUSED，备份旧文件，停服确认主进程为0、BCM17低，再同步和
+编译后启动；不改变超声覆盖或电机配置。具体完成状态以`PROJECT_STATE.md`本轮记录为准。
 
 2026-10-07超声试用：持久`zz-obstacle-commissioning.conf`仍为避障0/开机PAUSED。
 临时模板`tennis-robot-gateway-ultrasonic-trial.conf`只安装到
@@ -46,8 +110,8 @@ Echo 约 66ms；相邻测量至少间隔 70ms。当前采样周期 85ms，使用
 已接线且完成静态近/远阈值验证的这台车，使用
 `deploy/tennis-robot-gateway-obstacle-commissioning.conf` 作为持久 systemd drop-in。
 该持久文件设定`TENNIS_OBSTACLE_ENABLE=0`并保留`TENNIS_GATEWAY_BOOT_MODE=PAUSED`。
-没有临时覆盖时AUTO不读取超声，BCM23/24不由网关占用；本次开机临时试用覆盖使开关为1，
-启用采样及AUTO避障。整机重启恢复关闭；普通服务重启仍保留临时试用。
+没有临时启用覆盖时AUTO不读取超声，BCM23/24不由网关占用；2026-10-09实际开关为0。
+若另行按试用流程启用，普通服务重启仍保留试用，整机重启恢复关闭。
 只能在空旷场地、有人看护且急停和物理电源开关可用时人工切换AUTO；不得恢复AUTO开机。
 AUTO 下有效读数≤20cm即停车、取消捡球并进入避障；每次向左转 200ms 后停车静置、重新
 测距，连续两次新读数>30cm后停车等待新的摄像头画面，再恢复寻球。未锁定近障碍时完整

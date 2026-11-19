@@ -2,6 +2,10 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+.venv-yolo/
+models/tennis_yolo/*.onnx
+models/tennis_yolo/*.partial
+models/tennis_yolo/cache/
 node_modules/
 dist/
 build/

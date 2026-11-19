@@ -11,6 +11,8 @@ import time
 
 from .core import GatewayMode, GatewayMotion, RobotGatewayCore, TaskMode
 from .obstacle import ObstacleGuard, UltrasonicSampler
+from .pickup_sensor import InfraredSample, InfraredSampler, PickupFeedback
+from .video_geometry import camera_video_layout, compose_camera_video
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -36,6 +38,10 @@ class RuntimeSettings:
     obstacle_echo_pin: int = 24
     obstacle_enter_cm: float = 20.0
     obstacle_clear_cm: float = 30.0
+    pickup_sensor_enabled: bool = False
+    pickup_sensor_pin: int = 4
+    pickup_sensor_debounce_seconds: float = 0.02
+    pickup_sensor_timeout_seconds: float = 5.0
     boot_mode: GatewayMode = GatewayMode.AUTO
 
     @classmethod
@@ -77,6 +83,10 @@ class RuntimeSettings:
             obstacle_echo_pin=int(os.environ.get("TENNIS_OBSTACLE_ECHO_PIN", "24")),
             obstacle_enter_cm=float(os.environ.get("TENNIS_OBSTACLE_ENTER_CM", "20")),
             obstacle_clear_cm=float(os.environ.get("TENNIS_OBSTACLE_CLEAR_CM", "30")),
+            pickup_sensor_enabled=_env_bool("TENNIS_PICKUP_SENSOR_ENABLE"),
+            pickup_sensor_pin=int(os.environ.get("TENNIS_PICKUP_SENSOR_PIN", "4")),
+            pickup_sensor_debounce_seconds=float(os.environ.get("TENNIS_PICKUP_SENSOR_DEBOUNCE_SECONDS", "0.02")),
+            pickup_sensor_timeout_seconds=float(os.environ.get("TENNIS_PICKUP_SENSOR_TIMEOUT_SECONDS", "5")),
             boot_mode=boot_mode,
         )
         settings.validate()
@@ -112,6 +122,17 @@ class RuntimeSettings:
             raise ValueError("obstacle pins must differ from each other and task GPIO")
         if not 0 < self.obstacle_enter_cm < self.obstacle_clear_cm <= 600:
             raise ValueError("obstacle thresholds must satisfy 0 < enter < clear <= 600 cm")
+        if not 0 <= self.pickup_sensor_pin <= 27 or self.pickup_sensor_pin in {14, 15}:
+            raise ValueError("pickup sensor pin must be BCM 0..27 and not UART 14/15")
+        if self.pickup_sensor_enabled:
+            if self.pickup_sensor_pin in {self.mode_gpio_pin, *pins}:
+                raise ValueError("pickup sensor must not share task/ultrasonic GPIO pins")
+            if not self.mode_gpio_enabled:
+                raise ValueError("pickup sensor feedback requires TENNIS_MODE_GPIO_ENABLE=1")
+        if not 0.005 <= self.pickup_sensor_debounce_seconds <= 0.2:
+            raise ValueError("pickup sensor debounce must be within [0.005, 0.2] seconds")
+        if not 0.5 <= self.pickup_sensor_timeout_seconds <= 5.0:
+            raise ValueError("pickup sensor timeout must be within [0.5, 5] seconds")
 
 
 class LatestJpegFrame:
@@ -180,6 +201,7 @@ class RobotRuntime:
     ) -> None:
         self.core = core
         self.settings = settings or RuntimeSettings.from_environment()
+        self.settings.validate()
         self.project_folder = project_folder or Path(__file__).resolve().parent.parent
         self.frames = LatestJpegFrame()
         self._stop_event = Event()
@@ -196,12 +218,18 @@ class RobotRuntime:
             self.settings.obstacle_enter_cm,
             self.settings.obstacle_clear_cm,
         )
+        self._pickup_sampler = (InfraredSampler(
+            self.settings.pickup_sensor_pin, self.settings.pickup_sensor_debounce_seconds,
+        ) if self.settings.pickup_sensor_enabled else None)
+        self._pickup_feedback = PickupFeedback(self.settings.pickup_sensor_timeout_seconds)
 
         self.core.configure_runtime(
             video_available=self.settings.camera_enabled,
             motor_output_enabled=self.settings.motor_output_enabled,
             mode_gpio_enabled=self.settings.mode_gpio_enabled,
             mode_gpio_pin=self.settings.mode_gpio_pin,
+            pickup_sensor_enabled=self.settings.pickup_sensor_enabled,
+            pickup_sensor_pin=self.settings.pickup_sensor_pin,
             boot_mode=self.settings.boot_mode,
         )
 
@@ -211,6 +239,8 @@ class RobotRuntime:
         self._stop_event.clear()
         if self._obstacle_sampler is not None:
             self._obstacle_sampler.start()
+        if self._pickup_sampler is not None:
+            self._pickup_sampler.start()
         if self.settings.mode_gpio_enabled:
             mode_gpio_thread = Thread(
                 target=self._mode_gpio_loop,
@@ -245,6 +275,42 @@ class RobotRuntime:
         self._threads.clear()
         if self._obstacle_sampler is not None:
             self._obstacle_sampler.close()
+        if self._pickup_sampler is not None:
+            self._pickup_sampler.close()
+
+    def _cancel_pickup_feedback(self) -> None:
+        self._pickup_feedback.reset()
+        self.core.cancel_pickup_feedback()
+
+    def _feedback_check(self, controller, sample: InfraredSample, now: float,
+                        *, manual: bool = False) -> str | None:
+        """Return a stopping phase, or None to allow the existing arbitration."""
+        active = self._pickup_feedback.started_at is not None
+        if active:
+            result = self._pickup_feedback.step(sample, now)
+        elif manual:
+            result = self._pickup_feedback.begin(sample, now)
+        else:
+            result = ("IDLE" if PickupFeedback.healthy(sample, now) and sample.level == 0
+                      else "SENSOR_ERROR" if not PickupFeedback.healthy(sample, now)
+                      else "SENSOR_BLOCKED")
+        if result == "TRIGGERED":
+            controller.continue_pickup_after_trigger(self._pickup_feedback.POST_TRIGGER_SECONDS)
+            self.core.update_pickup_sensor(online=True, level=sample.level, result="SETTLING")
+            print(f"PICKUP FEEDBACK: TRIGGERED hold={self._pickup_feedback.POST_TRIGGER_SECONDS:.3f}s")
+            return None
+        if result in {"IDLE", "WAITING", "SETTLING"}:
+            if manual and not active:
+                self.core.update_pickup_sensor(online=True, level=sample.level, result="WAITING")
+            return None
+        if active or manual:
+            controller.finish_pickup()
+            result = self.core.finish_pickup_feedback(result)
+            self._pickup_feedback.reset()
+            print(f"PICKUP FEEDBACK: {result}")
+        else:
+            controller.wait_for_pickup_sensor()
+        return f"PICKUP {result}"
 
     def wait_for_frame(
         self,
@@ -322,6 +388,7 @@ class RobotRuntime:
             from tennis_ball_rpi import (
                 CAMERA_SHARPNESS,
                 DIGITAL_ZOOM,
+                DISPLAY_MAX_SIZE,
                 FILTER_CONFIG,
                 MultiBallTracker,
                 TargetConfirmation,
@@ -377,6 +444,9 @@ class RobotRuntime:
                     inference_rgb = apply_center_zoom(frame_rgb, DIGITAL_ZOOM)
                     features, _ = runner.get_features_from_image(inference_rgb)
                     preview_rgb = center_crop_square(inference_rgb)
+                    video_layout = camera_video_layout(
+                        inference_rgb.shape[1], inference_rgb.shape[0], DISPLAY_MAX_SIZE,
+                    )
                     result = runner.classify(features)
                     result_data = result.get("result", {})
 
@@ -459,13 +529,17 @@ class RobotRuntime:
                         ball_height=details["ball_height"],
                         camera_fps=fps,
                         inference_ms=inference_ms,
+                        video_inference_region=video_layout["region"],
                     )
 
-                    self._draw_gateway_status(display, cv2)
                     if now - last_video_at >= minimum_video_period:
+                        video_display = compose_camera_video(
+                            inference_rgb, display, cv2, video_layout,
+                        )
+                        self._draw_gateway_status(video_display, cv2)
                         encoded, jpeg = cv2.imencode(
                             ".jpg",
-                            display,
+                            video_display,
                             [cv2.IMWRITE_JPEG_QUALITY, self.settings.jpeg_quality],
                         )
                         if not encoded:
@@ -528,8 +602,19 @@ class RobotRuntime:
                 snapshot = self.core.control_snapshot()
                 mode = snapshot["mode"]
                 observation = self._get_observation()
+                now = time.monotonic()
+                sensor = self._pickup_sampler.snapshot() if self._pickup_sampler is not None else None
+                if sensor is not None:
+                    online = PickupFeedback.healthy(sensor, now)
+                    self.core.update_pickup_sensor(
+                        online=online, level=sensor.level,
+                        error=sensor.error if online or sensor.error else "STALE_SAMPLE",
+                    )
+                if mode is not GatewayMode.AUTO and snapshot["task_mode"] is not TaskMode.PICKUP:
+                    self._cancel_pickup_feedback()
 
                 if snapshot["emergency_stop"]:
+                    self._cancel_pickup_feedback()
                     self._obstacle_guard.reset()
                     actual = Motion.STOP
                     controller.stop()
@@ -537,6 +622,7 @@ class RobotRuntime:
                 elif mode is GatewayMode.AUTO:
                     observation_age = time.monotonic() - observation.captured_at
                     if not observation.valid or observation_age > self.MAX_OBSERVATION_AGE_SECONDS:
+                        self._cancel_pickup_feedback()
                         self._obstacle_guard.interrupt(time.monotonic())
                         actual = Motion.STOP
                         controller.stop()
@@ -547,6 +633,8 @@ class RobotRuntime:
                                 self._obstacle_sampler.snapshot(), time.monotonic()
                             ) if self._obstacle_sampler is not None else ("NORMAL", "")
                         )
+                        if obstacle_action != "NORMAL" or observation.captured_at <= obstacle_resume_after:
+                            self._cancel_pickup_feedback()
                         if obstacle_action == "STOP":
                             actual = Motion.STOP
                             controller.stop()
@@ -569,31 +657,50 @@ class RobotRuntime:
                             controller.stop()
                             search_phase = "OBSTACLE VISION WAIT"
                         else:
-                            actual = controller.update(
-                                "CENTER" if observation.area_ratio >= 1.0 else observation.position,
-                                observation.area_ratio,
-                                0.5 if observation.area_ratio >= 1.0 else observation.target_x,
-                                None if observation.area_ratio >= 1.0 else observation.target_bottom,
-                                observation.bottom_exit_loss,
-                                observation.captured_at,
-                                candidate_visible=observation.candidate_visible,
-                            )
-                            search_phase = (
-                                "TOO_CLOSE" if observation.area_ratio >= 1.0
-                                and not controller.pickup_active else controller.search_status
-                            )
+                            feedback_phase = (self._feedback_check(controller, sensor, now)
+                                              if sensor is not None else None)
+                            if feedback_phase is not None:
+                                actual, search_phase = Motion.STOP, feedback_phase
+                            else:
+                                actual = controller.update(
+                                    "CENTER" if observation.area_ratio >= 1.0 else observation.position,
+                                    observation.area_ratio,
+                                    0.5 if observation.area_ratio >= 1.0 else observation.target_x,
+                                    None if observation.area_ratio >= 1.0 else observation.target_bottom,
+                                    observation.bottom_exit_loss,
+                                    observation.captured_at,
+                                    candidate_visible=observation.candidate_visible,
+                                )
+                                if (sensor is not None and controller.pickup_active
+                                        and self._pickup_feedback.started_at is None):
+                                    self._pickup_feedback.begin(sensor, now)
+                                    controller.wait_for_pickup_feedback(self.settings.pickup_sensor_timeout_seconds)
+                                    self.core.update_pickup_sensor(online=True, level=sensor.level, result="WAITING")
+                                search_phase = (
+                                    "TOO_CLOSE" if observation.area_ratio >= 1.0
+                                    and not controller.pickup_active else controller.search_status
+                                )
                 elif mode is GatewayMode.MANUAL:
                     self._obstacle_guard.reset()
-                    actual = controller.drive_manual(
-                        motion_map[snapshot["motion"]],
-                        float(snapshot["manual_speed"]),
-                    )
-                    search_phase = "MANUAL"
+                    feedback_phase = (self._feedback_check(controller, sensor, now, manual=True)
+                                      if sensor is not None and snapshot["task_mode"] is TaskMode.PICKUP else None)
+                    if feedback_phase is not None:
+                        actual, search_phase = Motion.STOP, feedback_phase
+                    else:
+                        actual = controller.drive_manual(
+                            motion_map[snapshot["motion"]],
+                            float(snapshot["manual_speed"]),
+                        )
+                        search_phase = "MANUAL"
                 else:
                     self._obstacle_guard.reset()
                     actual = Motion.STOP
                     controller.stop()
                     search_phase = mode.value
+                    if (mode is GatewayMode.PAUSED and sensor is not None
+                            and snapshot["task_mode"] is TaskMode.PICKUP):
+                        feedback_phase = self._feedback_check(controller, sensor, now, manual=True)
+                        search_phase = feedback_phase or "PICKUP SENSOR WAIT"
 
                 self.core.update_runtime_motion(
                     gateway_map[actual],
@@ -612,6 +719,7 @@ class RobotRuntime:
                 f"motor runtime: {type(exc).__name__}: {exc}",
             )
         finally:
+            self._cancel_pickup_feedback()
             if controller is not None:
                 try:
                     controller.close()

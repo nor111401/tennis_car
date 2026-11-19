@@ -64,6 +64,7 @@ class GatewayState:
     ball_y: float | None = None
     ball_width: float | None = None
     ball_height: float | None = None
+    video_inference_region: dict[str, float] | None = None
     search_phase: str = "STARTING"
     camera_fps: float = 0.0
     inference_ms: float = 0.0
@@ -80,6 +81,12 @@ class GatewayState:
     mode_gpio_online: bool = False
     mode_gpio_level: int | None = None
     mode_gpio_error: str | None = None
+    pickup_sensor_enabled: bool = False
+    pickup_sensor_pin: int = 4
+    pickup_sensor_online: bool = False
+    pickup_sensor_level: int | None = None
+    pickup_sensor_error: str | None = None
+    pickup_result: str = "DISABLED"
 
     def telemetry(self, connected_clients: int) -> dict[str, Any]:
         return {
@@ -94,6 +101,10 @@ class GatewayState:
             "ballY": self.ball_y,
             "ballWidth": self.ball_width,
             "ballHeight": self.ball_height,
+            # ball* remains square-relative; this region is display metadata only.
+            "videoInferenceRegion": (
+                dict(self.video_inference_region) if self.video_inference_region else None
+            ),
             "searchPhase": self.search_phase,
             "cameraFps": self.camera_fps,
             "inferenceMs": self.inference_ms,
@@ -111,6 +122,12 @@ class GatewayState:
             "modeGpioOnline": self.mode_gpio_online,
             "modeGpioLevel": self.mode_gpio_level,
             "modeGpioError": self.mode_gpio_error,
+            "pickupSensorEnabled": self.pickup_sensor_enabled,
+            "pickupSensorPin": self.pickup_sensor_pin,
+            "pickupSensorOnline": self.pickup_sensor_online,
+            "pickupSensorLevel": self.pickup_sensor_level,
+            "pickupSensorError": self.pickup_sensor_error,
+            "pickupResult": self.pickup_result,
         }
 
 
@@ -233,6 +250,8 @@ class RobotGatewayCore:
         motor_output_enabled: bool,
         mode_gpio_enabled: bool = False,
         mode_gpio_pin: int = 17,
+        pickup_sensor_enabled: bool = False,
+        pickup_sensor_pin: int = 4,
         boot_mode: GatewayMode | None = None,
     ) -> None:
         with self._lock:
@@ -240,6 +259,9 @@ class RobotGatewayCore:
             self.state.motor_output_enabled = motor_output_enabled
             self.state.mode_gpio_enabled = mode_gpio_enabled
             self.state.mode_gpio_pin = mode_gpio_pin
+            self.state.pickup_sensor_enabled = pickup_sensor_enabled
+            self.state.pickup_sensor_pin = pickup_sensor_pin
+            self.state.pickup_result = "IDLE" if pickup_sensor_enabled else "DISABLED"
             self.state.task_mode = TaskMode.TRACKING
             if boot_mode is not None:
                 self.state.mode = boot_mode
@@ -258,6 +280,7 @@ class RobotGatewayCore:
         camera_fps: float,
         inference_ms: float,
         camera_online: bool = True,
+        video_inference_region: dict[str, float] | None = None,
     ) -> None:
         with self._lock:
             self.state.ball_detected = detected
@@ -266,6 +289,9 @@ class RobotGatewayCore:
             self.state.ball_y = ball_y
             self.state.ball_width = ball_width
             self.state.ball_height = ball_height
+            self.state.video_inference_region = (
+                dict(video_inference_region) if video_inference_region else None
+            )
             self.state.camera_fps = camera_fps
             self.state.inference_ms = inference_ms
             self.state.camera_online = camera_online
@@ -309,6 +335,32 @@ class RobotGatewayCore:
             self.state.mode_gpio_online = online
             self.state.mode_gpio_level = level
             self.state.mode_gpio_error = error[:300] if error else None
+
+    def update_pickup_sensor(self, *, online: bool, level: int | None,
+                             error: str | None = None, result: str | None = None) -> None:
+        with self._lock:
+            self.state.pickup_sensor_online = online
+            self.state.pickup_sensor_level = level
+            self.state.pickup_sensor_error = error[:300] if error else None
+            if result is not None:
+                self.state.pickup_result = result
+
+    def finish_pickup_feedback(self, result: str) -> str:
+        with self._lock:
+            if (self.state.emergency_stop or self.state.runtime_error is not None
+                    or self.state.task_mode is not TaskMode.PICKUP):
+                result = "CANCELLED"  # A concurrent safety/mode change wins too.
+            self.state.pickup_result = result
+            self.state.task_mode = TaskMode.TRACKING
+            self._force_stop()
+            if result in {"TIMEOUT", "SENSOR_ERROR", "SENSOR_BLOCKED"} and self.state.mode in {GatewayMode.AUTO, GatewayMode.MANUAL}:
+                self.state.mode = GatewayMode.PAUSED
+            return result
+
+    def cancel_pickup_feedback(self) -> None:
+        with self._lock:
+            if self.state.pickup_result in {"WAITING", "SETTLING"}:
+                self.state.pickup_result = "CANCELLED"
 
     def report_runtime_error(self, message: str, *, camera_failed: bool = False) -> None:
         with self._lock:
@@ -454,6 +506,9 @@ class RobotGatewayCore:
         if raw_mode not in {TaskMode.TRACKING.value, TaskMode.PICKUP.value}:
             return self._rejected("UNSUPPORTED_TASK_MODE")
         task_mode = TaskMode(raw_mode)
+        if task_mode is TaskMode.PICKUP and self.state.pickup_sensor_enabled:
+            if not self.state.pickup_sensor_online or self.state.pickup_sensor_level != 0:
+                return self._rejected("PICKUP_SENSOR_NOT_READY")
         self.state.task_mode = task_mode
         self.lease.last_heartbeat = self.clock()
         return CoreResult((

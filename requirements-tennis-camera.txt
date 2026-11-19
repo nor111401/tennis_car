@@ -1,0 +1,5 @@
+# Separate environment: python -m venv .venv-yolo
+numpy==2.5.5
+opencv-python-headless==5.0.0.93
+Pillow==12.3.0
+openvino==2026.4.1

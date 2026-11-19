@@ -1,4 +1,4 @@
-const CACHE_NAME = "tennis-rover-terminal-v13";
+const CACHE_NAME = "tennis-rover-terminal-v17";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -12,6 +12,7 @@ const APP_SHELL = [
   "./src/transport.js",
   "./src/video.js",
   "./src/overlay.js",
+  "./src/layout.js",
 ];
 
 self.addEventListener("install", (event) => {

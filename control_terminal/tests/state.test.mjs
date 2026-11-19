@@ -10,6 +10,15 @@ import {
   reduceState,
 } from "../src/state.js";
 
+test("legacy telemetry clears full-frame inference metadata", () => {
+  const state = reduceState(createInitialState(), {
+    type: "telemetry",
+    payload: { videoInferenceRegion: { x: .125, y: 0, width: .75, height: 1 } },
+  });
+  assert.equal(state.videoInferenceRegion.width, .75);
+  assert.equal(reduceState(state, { type: "telemetry", payload: {} }).videoInferenceRegion, null);
+});
+
 test("manual drive requires connection, control lease and manual mode", () => {
   let state = createInitialState();
   assert.equal(canSendManualDrive(state), false);

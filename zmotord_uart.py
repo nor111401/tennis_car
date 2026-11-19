@@ -389,6 +389,7 @@ class MotorController:
         self._search_step = 0
         self._pickup_consumed = False
         self._pickup_rearm_after = 0.0
+        self._pickup_search_observe_after: float | None = None
         self._bottom_exit_deadline: float | None = None
         self._pickup_open_deadline: float | None = None
         self._aim_turn_deadline: float | None = None
@@ -530,6 +531,22 @@ class MotorController:
             self._reset_aim()
             return self._update_lost_search()
 
+        # After a completed pickup, a later search can discover a different ball
+        # already at the bottom. Do not demand that it first appear above 80%.
+        # Keep the latch until a confirmed, non-too-close post-turn frame arrives.
+        if self._pickup_consumed and self._pickup_search_observe_after is not None:
+            observe_after = self._pickup_search_observe_after
+            if (self._clock() < observe_after or observation_time is None
+                    or observation_time <= observe_after):
+                self._reset_aim()
+                self._reset_lost_search()
+                self._set_motion(Motion.STOP)
+                return Motion.STOP
+            if area_ratio < self.config.close_area_ratio:
+                self._pickup_consumed = False
+                self._pickup_search_observe_after = None
+                print("PICKUP STATE: REARM_AFTER_SEARCH")
+
         if (
             self._pickup_consumed and target_bottom is not None
             and target_bottom >= self.config.bottom_exit_min_bottom
@@ -645,6 +662,7 @@ class MotorController:
             and (observation_time is None or observation_time > self._pickup_rearm_after)
         ):
             self._pickup_consumed = False
+            self._pickup_search_observe_after = None
 
         # A confirmed, aligned visible near ball starts the one-shot window now.
         if (
@@ -656,6 +674,7 @@ class MotorController:
         ):
             now = self._clock()
             self._pickup_consumed = True
+            self._pickup_search_observe_after = None
             self._bottom_exit_deadline = now + self.config.bottom_exit_forward_seconds
             self._pickup_open_deadline = now + self.config.pickup_open_seconds
             self._reset_aim()
@@ -743,6 +762,40 @@ class MotorController:
         self._reset_lost_search()
         self._set_motion(Motion.STOP)
         print("PICKUP STATE: COMPLETE")
+        return Motion.STOP
+
+    def wait_for_pickup_feedback(self, timeout_seconds: float) -> None:
+        """Replace only collector duration; never extend the committed drive window."""
+        if not 0.5 <= timeout_seconds <= 5.0:
+            raise ValueError("pickup feedback timeout must be within [0.5, 5] seconds")
+        if self._pickup_open_deadline is not None:
+            self._pickup_open_deadline = self._clock() + timeout_seconds
+
+    def wait_for_pickup_sensor(self) -> None:
+        """Hold safely for the input without forgetting a consumed near ball."""
+        self._reset_aim()
+        self._reset_candidate_confirmation()
+        self._reset_lost_search()
+        self._set_motion(Motion.STOP)
+
+    def continue_pickup_after_trigger(self, seconds: float) -> None:
+        """One bounded tail; do not restart a chassis that has already stopped."""
+        if not 0 < seconds <= 0.75:
+            raise ValueError("pickup post-trigger duration must be within (0, 0.75] seconds")
+        if self._pickup_open_deadline is not None:
+            deadline = min(self._clock() + seconds, self._pickup_open_deadline)
+            self._bottom_exit_deadline = deadline if self.bottom_exit_active else None
+
+    def finish_pickup(self) -> Motion:
+        """Stop on feedback/failure without rearming the same visible near ball."""
+        self._bottom_exit_deadline = None
+        self._pickup_open_deadline = None
+        self._pickup_consumed = True
+        self._pickup_search_observe_after = None
+        self._pickup_rearm_after = self._clock()
+        self._reset_aim()
+        self._reset_lost_search()
+        self._set_motion(Motion.STOP, force=True)
         return Motion.STOP
 
     def _update_candidate_confirmation(
@@ -860,6 +913,11 @@ class MotorController:
         phase: SearchPhase,
         now: float,
     ) -> None:
+        if self._pickup_consumed:
+            self._pickup_search_observe_after = (
+                now + self.config.search_turn_time_ms / 1000.0
+                + self.config.aim_settle_seconds
+            )
         self._set_search_phase(
             phase,
             now + self.config.search_turn_time_ms / 1000.0,
@@ -941,6 +999,7 @@ class MotorController:
         self._pickup_open_deadline = None
         self._pickup_consumed = False
         self._pickup_rearm_after = 0.0
+        self._pickup_search_observe_after = None
 
     def _reset_aim(self) -> None:
         self._aim_turn_deadline = None

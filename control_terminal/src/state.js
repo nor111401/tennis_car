@@ -38,6 +38,7 @@ export function createInitialState() {
     ballY: null,
     ballWidth: null,
     ballHeight: null,
+    videoInferenceRegion: null,
     searchPhase: "IDLE",
     cameraFps: 0,
     inferenceMs: 0,
@@ -85,6 +86,7 @@ export function reduceState(state, event) {
       return {
         ...state,
         ...event.payload,
+        videoInferenceRegion: event.payload.videoInferenceRegion ?? null,
         lastTelemetryAt: event.receivedAt || Date.now(),
       };
     case "mode":
