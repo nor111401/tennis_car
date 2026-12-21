@@ -18,6 +18,25 @@ const contentTypes = {
 const server = http.createServer((request, response) => {
   try {
     const pathname = decodeURIComponent(new URL(request.url, `http://${host}`).pathname);
+    if (pathname === "/external-camera/frame" && request.method === "GET") {
+      const bridgePort = Number(process.env.TENNIS_CAMERA_BRIDGE_PORT || 9010);
+      const upstream = http.get(`http://127.0.0.1:${bridgePort}/frame`, (incoming) => {
+        response.writeHead(incoming.statusCode, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        incoming.pipe(response);
+        incoming.on("error", () => response.destroy());
+      });
+      upstream.setTimeout(2000, () => upstream.destroy());
+      upstream.on("error", () => {
+        if (response.headersSent) return response.destroy();
+        response.writeHead(503, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        response.end(JSON.stringify({ live: false, status: "外置摄像头服务未启动" }));
+      });
+      response.on("close", () => upstream.destroy());
+      return;
+    }
     const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
     const candidate = normalize(join(root, relative));
     if (!candidate.startsWith(root)) {

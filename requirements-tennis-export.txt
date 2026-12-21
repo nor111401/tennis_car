@@ -1,0 +1,8 @@
+# Separate offline-export environment; not needed by the live viewer.
+torch==2.15.0
+torchvision==0.29.2
+ultralytics==8.4.244
+onnx==1.23.2
+numpy==2.5.5
+protobuf==6.33.6
+ml_dtypes==0.7.0

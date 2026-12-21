@@ -44,7 +44,7 @@
     <section class="video-card card">
       <div class="card-heading">
         <div>
-          <span class="eyebrow">CAMERA 01 · 中央区域识别</span>
+          <label class="eyebrow">视频来源 <select id="camera-source"><option value="robot">树莓派摄像头</option><option value="external">外置摄像头 · YOLO</option></select></label>
           <h1>实时视野</h1>
         </div>
         <div class="live-indicator"><span></span><b id="video-status">等待视频</b></div>
@@ -53,6 +53,7 @@
       <div class="video-viewport">
         <div id="video-stage" class="video-stage">
           <img id="robot-video" alt="树莓派摄像头实时画面">
+          <canvas id="external-overlay" hidden aria-label="地面标定，点击选择角点或查询坐标"></canvas>
           <div id="video-placeholder" class="video-placeholder">
             <div class="radar-grid"></div>
             <div class="horizon-line"></div>
@@ -66,6 +67,16 @@
             <span id="latency-badge">-- ms</span>
             <span id="mode-badge">AUTO</span>
           </div>
+        </div>
+      </div>
+
+      <div id="external-ground" hidden>
+        <canvas id="ground-map" width="180" height="150" aria-label="地面俯视小地图"></canvas>
+        <div class="ground-tools">
+          <div><button id="ground-start" type="button">四点标定</button> <button id="ground-undo" type="button">撤销</button></div>
+          <span id="ground-hint">请先标定地面矩形</span>
+          <label>宽 / 深（米，可留空）<input id="ground-width" type="number" min="0.01" step="any" placeholder="宽"><input id="ground-depth" type="number" min="0.01" step="any" placeholder="深"></label>
+          <span id="ground-coordinate">相对坐标 0～1 · 原点在左近角</span>
         </div>
       </div>
 

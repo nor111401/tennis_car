@@ -323,3 +323,18 @@ h3 { font-size: 20px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+#camera-source { color: #153c52; padding: 4px; max-width: 210px; }
+#external-overlay { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 6; cursor: crosshair; }
+#external-ground { display: flex; gap: 10px; padding: 8px 12px; background: #edf7f5; flex-shrink: 0; font-size: 12px; }
+#external-ground[hidden], #external-overlay[hidden], #robot-video[hidden] { display: none; }
+#ground-map { width: 180px; height: 150px; max-width: 35%; object-fit: contain; flex-shrink: 0; }
+.ground-tools { display: flex; flex-direction: column; gap: 6px; justify-content: center; min-width: 0; }
+.ground-tools input { width: 65px; padding: 4px; margin-left: 4px; }
+.ground-tools button { padding: 5px 9px; color: #145c63; border: 1px solid #89c3c2; border-radius: 5px; background: white; cursor: pointer; }
+#external-overlay:not([hidden]) ~ .camera-reticle { display: none; }
+.video-card:has(#external-ground:not([hidden])) .video-viewport { flex: 1 1 0; aspect-ratio: auto; min-height: 100px; }
+.video-card:has(#external-ground:not([hidden])) .video-stage { aspect-ratio: auto; }
+@media (max-width: 1100px) {
+  .video-card:has(#external-ground:not([hidden])) .video-viewport { flex: 1 0 220px; }
+}

@@ -15,6 +15,7 @@ import { RobotTransport } from "./transport.js";
 import { RobotVideoSession } from "./video.js";
 import { getContainedMediaRect, getCoveredMediaRect, mapNormalizedBoxToPixels } from "./overlay.js";
 import { observeFullFrameLayout } from "./layout.js";
+import { ExternalCamera } from "./external-camera.js";
 
 const TOKEN_STORAGE_KEY = "tennis-gateway-token";
 const ENDPOINT_STORAGE_KEY = "tennis-endpoint";
@@ -31,15 +32,19 @@ let state = createInitialState();
 let transport = null;
 let activeMotion = Motion.STOP;
 let driveTimer = null;
+const externalCamera = new ExternalCamera(elements);
+const usesExternalCamera = () => elements["camera-source"].value === "external";
 
 const videoSession = new RobotVideoSession(
   elements["robot-video"],
   (type, payload) => transport?.send(type, payload),
   (status) => {
+    if (usesExternalCamera()) return;
     elements["video-status"].textContent = status;
     logEvent(status);
   },
   () => {
+    if (usesExternalCamera()) return;
     elements["video-placeholder"].hidden = true;
     renderTargetBox();
   },
@@ -98,8 +103,10 @@ function disconnect() {
     status: ConnectionStatus.OFFLINE,
     detail: "连接已关闭",
   });
-  elements["video-placeholder"].hidden = false;
-  elements["video-status"].textContent = "等待视频";
+  if (!usesExternalCamera()) {
+    elements["video-placeholder"].hidden = false;
+    elements["video-status"].textContent = "等待视频";
+  }
 }
 
 function handleMessage(message) {
@@ -110,7 +117,7 @@ function handleMessage(message) {
         localStorage.setItem(TOKEN_STORAGE_KEY, elements.token.value);
       }
       logEvent(`已连接 ${payload.robotName || "树莓派小车"}`);
-      videoSession.request();
+      if (!usesExternalCamera()) videoSession.request();
       break;
     case "state.telemetry":
       dispatch({ type: "telemetry", payload, receivedAt: Date.now() });
@@ -146,6 +153,7 @@ function handleMessage(message) {
       logEvent(payload.active ? "紧急停车已锁定" : "紧急停车已解除，当前保持暂停");
       break;
     case "video.ready":
+      if (usesExternalCamera()) break;
       videoSession.connect(payload, {
         controlUrl: elements.endpoint.value.trim(),
         token: elements.token.value,
@@ -372,20 +380,24 @@ function render() {
 
   const confidencePercent = `${Math.round((state.confidence || 0) * 100)}%`;
   const ballLabel = state.ballDetected ? "已锁定" : "未发现";
+  if (!usesExternalCamera()) {
   elements["ball-state"].textContent = ballLabel;
   elements["confidence-state"].textContent = confidencePercent;
   elements["inference-state"].textContent = `${Math.round(state.inferenceMs || 0)} ms`;
   elements["search-state"].textContent = state.searchPhase || "IDLE";
   elements["fps-badge"].textContent = `${Number(state.cameraFps || 0).toFixed(1)} FPS`;
   elements["latency-badge"].textContent = state.latencyMs == null ? "-- ms" : `${Math.round(state.latencyMs)} ms`;
+  } else externalCamera.stats();
 
   elements["motor-state"].textContent = state.motorOnline ? "在线" : "离线";
   elements["motor-state"].className = state.motorOnline ? "good" : "bad";
   elements["uart-state"].textContent = state.uartOnline ? "正常" : "离线";
   elements["uart-state"].className = state.uartOnline ? "good" : "bad";
+  if (!usesExternalCamera()) {
   elements["vision-target"].textContent = ballLabel;
   elements["vision-fps"].textContent = `${Number(state.cameraFps || 0).toFixed(1)} FPS`;
   elements["vision-confidence"].textContent = confidencePercent;
+  }
 
   renderTargetBox();
 }
@@ -394,7 +406,7 @@ function renderTargetBox() {
   const box = elements["target-box"];
   const stage = elements["video-stage"];
   const image = elements["robot-video"];
-  if (!state.ballDetected || state.ballX == null || state.ballY == null) {
+  if (usesExternalCamera() || !state.ballDetected || state.ballX == null || state.ballY == null) {
     box.hidden = true;
     return;
   }
@@ -564,5 +576,21 @@ if ("serviceWorker" in navigator) {
 }
 
 logEvent("终端已就绪，当前处于只读安全状态");
+elements["camera-source"].addEventListener("change", () => {
+  videoSession.close();
+  externalCamera.key=null;
+  externalCamera.setActive(usesExternalCamera());
+  elements["robot-video"].alt=usesExternalCamera() ? "外置摄像头实时画面" : "树莓派摄像头实时画面";
+  if (!usesExternalCamera()) {
+    elements["robot-video"].hidden=false;
+    elements["video-status"].textContent="等待树莓派视频";
+    if (transport) videoSession.request();
+  }
+  render();
+});
+if (new URLSearchParams(location.search).get("camera") === "external") {
+  elements["camera-source"].value="external";
+  elements["camera-source"].dispatchEvent(new Event("change"));
+}
 render();
 observeFullFrameLayout(elements["robot-video"], renderTargetBox);

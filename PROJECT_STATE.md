@@ -1,8 +1,8 @@
 # 网球小车项目状态与架构回溯
 
-Last updated：2026-11-19（Asia/Shanghai；整理全部项目改动提交Git，外置RTSP/YOLO及小车现场验收边界保持原记录）
+Last updated：2026-12-18（Asia/Shanghai；外置RTSP/YOLO接入网页上位机，新增网页四点标定，实景待网线恢复）
 
-Repository：`D:\code\python\tennis`，Git 分支 `main`；远程`origin`为
+Repository：当前Windows工作副本`D:\document\大创2.0\tennis car`（原工作副本`D:\code\python\tennis`），Git 分支 `main`；远程`origin`为
 `https://github.com/nor111401/tennis_car.git`（用户2026-10-07指定）。
 
 历史版本快照标签：`midtest_stable`，用于保存方向记忆搜索实现前的基线。
@@ -36,6 +36,11 @@ Repository：`D:\code\python\tennis`，Git 分支 `main`；远程`origin`为
 
 当前已经具备：
 
+- Windows网页可选择外置RTSP摄像头。双击 `start_web_console.cmd` 启动电脑端桥接与网页，
+  打开 `http://127.0.0.1:4173/?camera=external`。YOLO在电脑执行，网页显示配对的画面和检测框，
+  提供四点标定、俯视图、点击查询和可选米制尺寸。桥接只监听127.0.0.1:9010，经Node同源转发，
+  不传递RTSP凭据，视频请求不进入PWA缓存。外置地面坐标仅用于观察。
+
 - Raspberry Pi 摄像头采集和本地网球识别。
 - 颜色候选、轮廓过滤和轻量训练验证器的两级识别。
 - 目标连续帧确认、位置判断、接近停车和丢球分阶段搜索。
@@ -48,9 +53,15 @@ Repository：`D:\code\python\tennis`，Git 分支 `main`；远程`origin`为
 - 独立二维车辆仿真项目。
 - 独立 Windows 外置 RTSP 网球检测：`rtsp_tennis_camera.py`，双击
   `start_tennis_detection.cmd`；默认网球专用RJTPP YOLOv8n，OpenVINO在电脑执行，AUTO优先Intel GPU。
-  可选CamThink同源导出版或原NPZ模型。已按用户要求删除纯预览脚本/启动入口，取流逻辑迁入新主程序。
+  可选CamThink同源导出版、KJFK YOLOv8m独立微调权重或原NPZ模型。已按用户要求删除纯预览脚本/启动入口，取流逻辑迁入新主程序。
   独立`.venv-yolo`保留原环境，未改摄像头固件或车辆控制；后台最新帧、低延迟单线程解码、断流重连，
-  检测结果与画面严格配对。GPU离线样例/GUI通过，当前摄像头实时取流未通过，现场误检改善未验收。
+  检测结果与画面严格配对。2026-12-17用户确认外置摄像头窗口已出图；此前实时取流失败见历史记录。
+  动态RJTPP默认1280×1280、门槛仍0.50，可用`--input-size 640`对照；固定模型默认沿用自身尺寸。
+  高分辨率并不保证置信度提高，5米远球稳定性与误检改善仍待验收。
+  KJFK已固定源PT/ONNX哈希并本地转换验证，默认960；专用`start_tennis_detection_yolov8m.cmd`
+  使用CPU/0.50（本机CPU明显快于GPU），普通入口仍为原RJTPP/AUTO。
+  用户随后试用反馈KJFK更差、无法识别；已关闭其窗口并恢复RJTPP/1280/CPU/0.50。
+  排查取得的3张实时图中未见球，不能用它们量化复现漏检；KJFK仍仅作为候选保留，不宣称更准确。
 - 2026-10-18可选BCM4收球红外反馈已部署到`10.118.160.9`并通过持久覆盖启用；
   用户确认电机物理断电、BCM4/物理7、DO不超过3.3V及空闲低/过球高。
   新事件确认后延续750ms再结束收集并STOP，重复事件不续期；机构总上限仍5秒。
@@ -114,10 +125,18 @@ Repository：`D:\code\python\tennis`，Git 分支 `main`；远程`origin`为
 
 | 路径 | 作用 |
 |---|---|
+| `external_camera_web.py` | 本机RTSP/YOLO最新帧JPEG和配对检测结果HTTP桥接 |
+| `start_web_console.cmd`、`start_web_console.ps1` | 启动桥接、网页服务并打开外置摄像头视图 |
+| `control_terminal/src/external-camera.js` | 网页取帧、检测框、四点换算、俯视小地图 |
+| `test_external_camera_web.py` | JPEG尺寸、帧框配对、旧帧和断线清空、HTTP不缓存回归 |
 | `tennis_ball_rpi.py` | Raspberry Pi 主循环、摄像头、推理、显示和自动电机调用 |
 | `rtsp_tennis_camera.py` | Windows RTSP网球检测窗口、取流/检测线程、性能叠加与断流重连 |
 | `rtsp_tennis_detector.py` | 现有NPZ网球模型的完整矩形画面适配器，仅图像处理，不导入电机模块 |
 | `start_tennis_detection.cmd` | 使用独立`.venv-yolo`启动网球专用YOLO；可切换原NPZ对照 |
+| `start_tennis_detection_yolov8m.cmd` | KJFK YOLOv8m/960、CPU、0.50专用入口，保留原入口 |
+| `prepare_tennis_yolov8m.py` | 固定来源/哈希下载PT、安全加载并本地导出KJFK ONNX，不上传图像 |
+| `requirements-tennis-export.txt` | 单独导出环境版本，不改`.venv-yolo`检测环境 |
+| `compare_tennis_models.py` | 相同原图对照RJTPP/1280、RJTPP/960、KJFK/960，保存框/分数/耗时和并排图 |
 | `test_rtsp_tennis_detector.py` | 模型适配、左右边缘/矩形映射、阈值、异步帧配对与断线清框回归 |
 | `yolo_tennis_detector.py` | 单类网球ONNX/OpenVINO、哈希核对、完整画面补边/NMS与GPU/CPU选择 |
 | `download_tennis_models.py` | 固定来源下载并校验两个同源ONNX导出版，不保存临时签名URL |
@@ -594,6 +613,9 @@ PAUSED。尚未验证实车避障T200转向及清障恢复。
 
 ## 11. 测试和部署
 
+外置摄像头窗口通过 `ground_calibration.py` 提供会话内四点标定。详见
+`docs/RTSP_CAMERA_PREVIEW.md`。地面坐标仅供显示，不发送给车辆。
+
 Python测试：
 
 - `test_pickup_reacquire.py`：10项现场几何复现、连续同球/短丢失不重复、搜索停稳后新帧、
@@ -625,11 +647,16 @@ Python测试：
   树莓派仍使用其独立运行环境。2026-11-17确认该`.venv`还有Pillow/Tkinter，独立RTSP
   预览使用Tkinter显示，因此不需要更换OpenCV或安装新的依赖。
 
-外置RTSP网球检测（2026-11-17，当前状态）：
+外置RTSP网球检测（2026-12-17更新；2026-11-17验证保留为历史结果）：
 
 - 入口`start_tennis_detection.cmd`，主程序`rtsp_tennis_camera.py`；原纯预览脚本/入口及其独立
   依赖清单已删除。共享取流代码保留在检测主程序，始终启用检测，原NPZ通过`--detector legacy`选择。
-- 默认`--detector rjtpp --device AUTO --confidence 0.50`；另有`camthink`同源导出版。
+- 默认`--detector rjtpp --device AUTO --confidence 0.50`；另有`camthink`同源导出版及`kjfk`独立微调模型。
+  KJFK源为`kjfk/tennis-ball-detector-yolov8m`固定revision `2c87e925b73bc47b092f758e9275bd6eb6396e0e`，
+  PT SHA256 `980c68ac1573052283fc1b8c5da37d494a7a6f4c56c8d00fd16ec851c147c021`；ONNX及许可/导出版本见模型清单。
+  默认960动态输入、单类tennis ball、FP32/opset17/无内置NMS；已有原模型/权重不覆盖。
+  采用0.50统一门槛并保留多个球，不沿用发布者0.15/只选最高分单球的示例行为。
+  KJFK通过独立导出环境恢复，普通下载器仍仅下载两个公开ONNX，不误把PT当ONNX下载。
   默认ONNX的来源、revision及SHA256固定于`yolo_tennis_detector.MODELS`，启动时核对哈希；
   `download_tennis_models.py`只在校验成功后安装，已有哈希不符文件保留并报错，不自动覆盖。
   两个来源均仅一类tennis-ball，但CamThink描述中的原始PT哈希与RJTPP一致，不是独立训练模型。
@@ -642,10 +669,12 @@ Python测试：
   Intel Arc Pro Graphics可见CPU/GPU/NPU，本轮实际执行设备`OpenVINO GPU.0`，不使用NVIDIA CUDA。
   AUTO优先GPU，编译失败显式提示回退CPU；显式GPU选择失败报错。最初GPU配置NUM_STREAMS整数不兼容，
   已移除此配置并在正常Windows会话复验GPU成功。导入OpenVINO时临时使用其CI遥测禁用机制，随后恢复环境变量。
-- YOLO完整源图BGR→RGB，等比补边640×640、NCHW float32/255，不裁切或先做颜色筛选；
+- YOLO完整源图BGR→RGB，等比补边、NCHW float32/255，不裁切或先做颜色筛选；
   YOLOv8第五维直接作为分类分数，无objectness相乘，NMS IoU0.45；去除无效/非有限/补边框，
   再映射回完整原图的归一化坐标。自定义ONNX须有单类tennis-ball元数据，通用sports-ball模型拒绝。
-  动态RJTPP原导出标记1280，本程序为实时性固定640；小远球缩放损失仍是限制。
+  动态RJTPP原导出标记1280，现默认1280，可用`--input-size 640`恢复旧尺寸。
+  显式边长须为320～2048的32倍数，固定模型仅接受自身尺寸；legacy拒绝此参数。
+  小远球缩放损失仍是限制，未伪造或平滑提高分类分数；性能/现场精度须分别测量。
 - 默认摄像头`192.168.1.10:554`、通道1、主码流，账号/密码仅运行时环境或隐藏输入，不保存完整凭据URL。
   保留TCP低缓冲及`CAP_PROP_N_THREADS=1`，`--profile compatible`回退原参数；FFmpeg选项为进程级。
   采集/检测最新帧单槽，框与其原帧配对，重连世代不一致不沿用旧结果；打开/读取超时5/3秒、失败2秒重试，
@@ -973,6 +1002,84 @@ TENNIS_MOTOR_ENABLE=1 python3 tennis_ball_rpi.py
     完全不依据前向距离决策，可能撞墙；务必在空旷有人看护的场地使用。
 
 ## 13. 变更记录
+
+- 2026-12-18：用户要求将当前外置摄像头与网页标定版本上传到新分支，原拟名称含空格，
+  采用Git合法名称`oversee-camera-v1`，仅提交并推送该分支，不合并、不移动main或既有标签。
+  包含当前工作副本的摄像头/模型准备/对比工具、网页桥接/标定、启动器、测试及说明。
+  下载权重、虚拟环境、训练数据、日志和tmp继续按.gitignore排除且保留在本机。
+  沿用上一条记录中的34项Python与25项Node测试，本次归档不改变运行功能、不重跑实机测试。
+  上传结果以本地提交和远端分支哈希一致为准，现场网络断开与实景待验收状态保持不变。
+
+- 2026-12-18：将外置摄像头接入上位机网页。新增本机9010桥接，复用CameraStream/DetectionStream，
+  RJTPP/CPU/1280/0.50；JPEG网页预览最长边960，检测仍使用原图。Node转发固定本机端口，
+  可用TENNIS_CAMERA_BRIDGE_PORT指定测试端口。网页独立串行轮询、请求超时重试、断线隐藏旧图/目标，
+  与树莓派视频可切换。新增网页四点标定、俯视图、相对/米制坐标，标定只在当前页面会话保留，
+  镜头位置、焦距或裁切改变后需重标。按框底边中点近似地面接触位置，坐标不接入车辆运动。
+  PWA升至v18并排除动态帧缓存。启动脚本后台运行两服务，日志位于tmp/web-*.log。
+  `.venv-yolo\\Scripts\\python.exe -X utf8 -m unittest test_external_camera_web test_ground_calibration test_yolo_tennis_detector test_rtsp_tennis_detector`
+  34项通过；control_terminal下`npm test`25项、`npm run check`、`node --check src/external-camera.js`通过。
+  浏览器模拟视频验证画面/框、标定、点击查询、4×6米坐标换算、切回树莓派，未见脚本错误；
+  初版标定面板溢出已修复并实看完整布局。临时4174/9011模拟服务已停止。
+  正式4173/9010已启动，网卡显示Disconnected，RTSP超时重试，未验证真实视频网页帧率、实地误差和车辆运动。
+
+- 2026-12-18：新增四角单应变换、右侧俯视图、区域内网球框底边中点估算、点击查询及可选米制尺寸。
+  视频统计默认收起。机位改变或重开窗口须标定。运行
+  `.venv-yolo\Scripts\python.exe -X utf8 -m unittest test_ground_calibration test_yolo_tennis_detector test_rtsp_tennis_detector`
+  通过31项，包含合成梯形及Tk面板测试。RJTPP/1280/CPU/0.50启动成功，网卡断开导致RTSP超时，
+  未验证实景误差、整车和网页。未接入车辆控制。
+
+- 2026-12-17：用户反馈KJFK YOLOv8m试用效果更差、无法识别网球。关闭对应窗口并恢复
+  RJTPP YOLOv8n/1280/CPU/0.50，日志确认模型/输入/门槛及预览启动；未降低阈值或覆盖权重。
+  只读取得3张实时1920×1080帧，采样时画面为近处花纹表面、未见网球；三个配置均无过门槛目标，
+  此结果不能替代用户此前有球场景的漏检验证。已请求用户对准球后再采样。
+  在首张背景图的相同960补边输入上，安全加载原始PT并与本地ONNX比较：
+  PyTorch最高类分数0.000270174，OpenVINO默认CPU为0.000335350，最大分数差约6.52e-5；
+  显式FP32时最高分0.000270178，最大分数差3.58e-9、坐标最大差0.000488像素。
+  该图未见明显导出数值错误，但不证明有球样本等效或现场准确率；默认CPU精度与显式FP32不同。
+  本轮未修改运行源代码、模型、阈值或固件，只维护试用事实；未重跑单测/车辆/前端套件，
+  未发送运动命令或推送Git。排查原图/原始输出/JSON仅存于忽略的`tmp/model-diagnostic/`。
+
+- 2026-12-17：按用户要求准备现成KJFK YOLOv8m与原RJTPP对照。下载52,048,651字节PT，
+  固定源revision/SHA256，确认单类tennis ball及25,856,899参数；用独立导出环境CPU PyTorch2.15.0/
+  torchvision0.29.2/Ultralytics8.4.244/ONNX1.23.2转换，960动态输入/opset17/FP32/不简化/无内置NMS。
+  PT采用`weights_only=True`及固定类型白名单，禁用自动安装；ONNX元数据归一化后103,443,424字节，
+  SHA256 `e25b4af7b2452b113f752f4f1f0a75f598213ba353471a43cfc3326e420f737d`。
+  正式`prepare_tennis_yolov8m.py`在另一路径完整重导出得相同哈希，已有文件校验入口亦通过；
+  模型/缓存继续Git忽略，未替换原NPZ或RJTPP，不上传摄像头图像，不推送Git。
+  新增`--detector kjfk`、专用CPU/0.50入口、同图并排/JSON工具及独立导出依赖清单；原入口/AUTO不变。
+  CPU/GPU各同一组8张空白1920×1080帧、预热2次：RJTPP/1280中位23.61/108.04ms，
+  RJTPP/960为14.49/60.24ms，KJFK/960为59.30/579.19ms，含预处理/后处理，不等于GUI帧率。
+  因本机CPU更快，YOLOv8m专用脚本显式CPU，可由后附`--device GPU`覆盖。
+  `.venv-yolo/Scripts/python.exe -X utf8 -m unittest -v test_yolo_tennis_detector test_rtsp_tennis_detector`
+  27项通过，含KJFK真实CPU图/960默认/空帧清框及下载器不误下载候选；OpenVINO GPU实际加载/推理也通过。
+  `compare_tennis_models.py --benchmark --output tmp/tennis-model-comparison-gpu`及
+  `--benchmark --device CPU --output tmp/tennis-model-comparison-cpu`均完成。
+  `compare_tennis_models.py --images tmp/comparison-smoke-input.png --device CPU --output tmp/comparison-smoke`
+  与JSON/三联图1920像素宽内联断言通过（合成黑图，只验证工具）；报告不是准确率/召回率。
+  六份修改/新增Python的`-W error -m py_compile`、运行环境`-m pip check`及
+  `git -c core.safecrlf=false diff --check`通过。
+  正常Windows会话`start_tennis_detection_yolov8m.cmd --duration 3`退出0，日志确认KJFK/CPU、
+  输入960×960、门槛50%、预览窗口启动；该启动检查不构成真球识别验收。
+  用户明确当前不方便放球，先准备模型；没有现场真球/5米精度对照，不能声称新模型效果更好。
+  未运行完整车辆/前端测试或树莓派/GPIO/UART/电机部署（仅Windows视觉候选和工具改动）。
+
+- 2026-12-17：按用户要求改善约5米远球，动态RJTPP输入默认从640提升到1280，
+  新增`--input-size`供640/1280对照；置信度恢复并保持0.50，不人为提高分数。
+  固定图默认沿用自身尺寸，拒绝不兼容显式尺寸；保留完整视野/补边/坐标反变换，
+  相机固件、权重、车辆控制与安全仲裁均未改，未推送Git。
+  本机重建忽略的`.venv-yolo`并恢复哈希固定RJTPP权重；摄像头只读发现仍为192.168.1.10。
+  本机有线网口保留192.168.10.241，另加活动配置192.168.1.20/24（无网关、允许作源地址），
+  重启可能失效，未改Wi-Fi；RTSP OPTIONS返回200，用户已确认此前检测窗口出图。
+  `.venv-yolo/Scripts/python.exe -X utf8 -m unittest -v test_yolo_tennis_detector test_rtsp_tennis_detector`
+  24项通过：含640/默认1280真实CPU图、1080p补边反映射、固定图不兼容拒绝、CLI校验与异步配对。
+  同样两模块`-m unittest -q`24项复核通过；`.venv-yolo/Scripts/python.exe -W error -m py_compile
+  yolo_tennis_detector.py rtsp_tennis_camera.py test_yolo_tennis_detector.py`和
+  `git -c core.safecrlf=false diff --check`通过。
+  `tmp/compare_yolo_sizes.py`在同一组8张实物1920×1080帧上以0.50门槛执行两种尺寸GPU推理：
+  640中位30.45ms、1280中位140.93ms（含预处理/后处理，不等于GUI帧率）。两种尺寸8帧均无过门槛目标，
+  没有人工真值，不能据此证明5米置信度/召回率改善；现场需放置真球复验，分块检测/微调未实施。
+  当前启动参数为`rtsp_tennis_camera.py --input-size 1280 --confidence 0.50`。
+  未运行完整车辆/前端测试或树莓派部署（仅Windows视觉改动）；未发送运动命令。
 
 - 2026-11-19：按用户要求整理全部已跟踪/非忽略项目改动提交并上传Git，目标为现有origin/main，
   不强推、不新建或移动标签。包含终端、矩形视频/坐标、红外750ms及搜索重获、RTSP/YOLO与相关测试/文档。

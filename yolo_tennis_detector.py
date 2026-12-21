@@ -27,6 +27,13 @@ MODELS = {
         "sha256": "1cdcaae253627500c618d73a2e1ef5f41946aa831b75f8221d33a6a37ad34c8a",
         "url": "https://model.camthink.ai/models/tennis-ball-detection-yolov8/download?file_id=624",
     },
+    "kjfk": {
+        "file": "kjfk_yolov8m.onnx", "title": "KJFK YOLOv8m",
+        "sha256": "e25b4af7b2452b113f752f4f1f0a75f598213ba353471a43cfc3326e420f737d",
+        "url": None, "input_size": 960,
+        "source_revision": "2c87e925b73bc47b092f758e9275bd6eb6396e0e",
+        "source_sha256": "980c68ac1573052283fc1b8c5da37d494a7a6f4c56c8d00fd16ec851c147c021",
+    },
 }
 
 
@@ -103,15 +110,20 @@ def decode_output(output: np.ndarray, geometry: Letterbox, confidence: float,
 
 
 class YoloTennisDetector:
-    def __init__(self, model_name="rjtpp", model_path=None, device="AUTO", confidence=0.50):
+    def __init__(self, model_name="rjtpp", model_path=None, device="AUTO", confidence=0.50,
+                 input_size=None):
         if model_name not in MODELS or device not in ("AUTO", "GPU", "CPU"):
             raise ValueError("Unknown tennis model or device")
         if not 0 < confidence <= 1:
             raise ValueError("Confidence must be in (0, 1]")
+        if input_size is not None and (type(input_size) is not int
+                                      or not 320 <= input_size <= 2048 or input_size % 32):
+            raise ValueError("Input size must be a multiple of 32 between 320 and 2048")
         specification = MODELS[model_name]
         path = Path(model_path) if model_path else MODEL_DIRECTORY / specification["file"]
         if not path.is_file():
-            raise FileNotFoundError("Model missing; run download_tennis_models.py")
+            script = "prepare_tennis_yolov8m.py" if model_name == "kjfk" else "download_tennis_models.py"
+            raise FileNotFoundError(f"Model missing; run {script}")
         if not model_path and hashlib.sha256(path.read_bytes()).hexdigest() != specification["sha256"]:
             raise ValueError("Model SHA256 mismatch; download the pinned artifact again")
         # OpenVINO's conversion-tools import enables usage telemetry by default.
@@ -142,10 +154,16 @@ class YoloTennisDetector:
         if shape.rank.get_length() != 4 or not shape[1].compatible(ov.Dimension(3)):
             raise ValueError("Expected NCHW RGB input")
         if shape.is_dynamic:
-            model.reshape({model.input().get_any_name(): [1, 3, 640, 640]})
+            side = input_size or specification.get("input_size", 1280)
+            target_shape = [1, 3, side, side]
+            if not shape.compatible(ov.PartialShape(target_shape)):
+                raise ValueError(f"Model input does not support {side}x{side}")
+            model.reshape({model.input().get_any_name(): target_shape})
         batch, channels, height, width = model.input().shape
         if batch != 1 or channels != 3 or not (32 <= width <= 2048 and 32 <= height <= 2048):
             raise ValueError("Unsupported input dimensions")
+        if input_size is not None and (width != input_size or height != input_size):
+            raise ValueError(f"Model has fixed input {width}x{height}; requested {input_size}x{input_size}")
         self.input_size = (int(width), int(height))
         output_shape = model.output().partial_shape
         if output_shape.rank.get_length() != 3:

@@ -294,6 +294,9 @@ class DetectionStream(threading.Thread):
             next_detection = now + 1.0 / self.max_fps
 
 
+from ground_calibration import GroundPanel
+
+
 class PreviewWindow:
     def __init__(self, root: tk.Tk, reader: CameraStream, host: str, stream: int):
         self.root = root
@@ -316,7 +319,7 @@ class PreviewWindow:
             f"{min(1280, root.winfo_screenwidth() - 80)}x"
             f"{min(760, root.winfo_screenheight() - 100)}"
         )
-        root.minsize(640, 400)
+        root.minsize(800, 500)
         root.configure(background="#111827")
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Escape>", lambda _event: self.close())
@@ -333,6 +336,7 @@ class PreviewWindow:
         ttk.Button(footer, text="重新连接", command=reader.reconnect).pack(side="right")
         self.canvas = tk.Canvas(root, background="#080d16", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
+        self.ground = GroundPanel(root, self.canvas)
         self._image_item = self.canvas.create_image(0, 0, anchor="center")
         self._message_item = self.canvas.create_text(
             0, 0, fill="#cbd5e1", font=("Microsoft YaHei UI", 17), justify="center"
@@ -383,12 +387,16 @@ class PreviewWindow:
                     self._displayed_times.append(now)
                 self.canvas.coords(self._image_item, width / 2, height / 2)
                 self._draw_detections(sample, width, height, image.width, image.height)
+                self.ground.update(((width-image.width)/2, (height-image.height)/2,
+                                    image.width, image.height), sample.detections)
             if not self._video_visible:
                 self.canvas.itemconfigure(self._image_item, state="normal")
                 self.canvas.itemconfigure(self._message_item, state="hidden")
                 self._video_visible = True
         else:
             self.canvas.itemconfigure(self._image_item, state="hidden")
+            if self.ground.viewport:
+                self.ground.update(None, ())
             self.canvas.delete("detection")
             self._video_visible = False
             message = (
@@ -431,7 +439,9 @@ class PreviewWindow:
             )
             if sample.detection_warning:
                 stats += "\n" + sample.detection_warning
-        self.canvas.itemconfigure(self._stats_item, text=stats)
+        visibility = "normal" if self.ground.info.get() and not self.ground.selecting else "hidden"
+        self.canvas.itemconfigure(self._panel_item, state=visibility)
+        self.canvas.itemconfigure(self._stats_item, text=stats, state=visibility)
         bounds = self.canvas.bbox(self._stats_item)
         if bounds:
             self.canvas.coords(
@@ -487,10 +497,11 @@ def parse_args(argv=None):
     parser.add_argument("--user", default=os.environ.get("TENNIS_CAMERA_USER", "admin"), help="本地取流用户名")
     parser.add_argument("--ask-password", action="store_true", help="启动时隐藏输入取流密码，不保存")
     parser.add_argument("--duration", type=float, default=0, help="自动关闭秒数；0 表示持续显示")
-    parser.add_argument("--detector", choices=("rjtpp", "camthink", "legacy"), default="rjtpp", help="网球模型：rjtpp / camthink / legacy")
+    parser.add_argument("--detector", choices=("rjtpp", "camthink", "kjfk", "legacy"), default="rjtpp", help="网球模型：rjtpp(v8n) / kjfk(v8m) / camthink / legacy")
     parser.add_argument("--model", type=Path, default=None, help="可选本地模型路径：YOLO用ONNX，legacy用NPZ")
     parser.add_argument("--device", choices=("AUTO", "GPU", "CPU"), default="AUTO", help="YOLO推理设备；AUTO优先Intel GPU")
     parser.add_argument("--confidence", type=float, default=0.50, help="YOLO置信度门槛，默认0.50")
+    parser.add_argument("--input-size", type=int, default=None, help="YOLO输入边长：RJTPP默认1280，KJFK默认960，固定模型沿用原尺寸；可设640作对照")
     parser.add_argument("--detect-max-side", type=int, default=1280, help="仅legacy：输入最长边，默认1280")
     parser.add_argument("--detect-max-fps", type=float, default=12.0, help="最大检测频率，默认12 FPS")
     parser.add_argument("--detect-min-area", type=float, default=None, help="仅legacy：最小球面积比例，默认沿用原配置")
@@ -509,6 +520,11 @@ def parse_args(argv=None):
         parser.error("最小球面积比例必须大于0且不超过1")
     if not 0 < args.confidence <= 1:
         parser.error("置信度门槛必须大于0且不超过1")
+    if args.input_size is not None:
+        if args.detector == "legacy":
+            parser.error("--input-size仅用于YOLO；legacy请使用--detect-max-side")
+        if not 320 <= args.input_size <= 2048 or args.input_size % 32:
+            parser.error("YOLO输入边长必须是320～2048之间的32倍数")
     return args
 
 
@@ -521,11 +537,15 @@ def main(argv=None) -> int:
             detector = TennisDetector(args.model or DEFAULT_MODEL, args.detect_max_side, args.detect_min_area)
         else:
             from yolo_tennis_detector import YoloTennisDetector
-            detector = YoloTennisDetector(args.detector, args.model, args.device, args.confidence)
+            detector = YoloTennisDetector(args.detector, args.model, args.device, args.confidence,
+                                          input_size=args.input_size)
     except (ImportError, OSError, ValueError, KeyError, RuntimeError) as exc:
-        print(f"模型加载失败（{type(exc).__name__}），请检查模型文件和运行环境；详见使用说明。", file=sys.stderr)
+        detail = str(exc) if isinstance(exc, ValueError) else "请检查模型文件和运行环境；详见使用说明。"
+        print(f"模型加载失败（{type(exc).__name__}）：{detail}", file=sys.stderr)
         return 1
     print(f"模型已就绪：{getattr(detector, 'model_name', '原轻量网球模型')} / {getattr(detector, 'device', 'CPU')}", flush=True)
+    if args.detector != "legacy":
+        print(f"YOLO输入：{detector.input_size[0]}×{detector.input_size[1]}；置信度门槛：{args.confidence:.0%}", flush=True)
     password = (
         getpass.getpass("摄像头取流密码（输入隐藏）：")
         if args.ask_password else os.environ.get("TENNIS_CAMERA_PASSWORD", "")

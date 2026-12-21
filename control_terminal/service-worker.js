@@ -1,4 +1,4 @@
-const CACHE_NAME = "tennis-rover-terminal-v17";
+const CACHE_NAME = "tennis-rover-terminal-v18";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -13,6 +13,7 @@ const APP_SHELL = [
   "./src/video.js",
   "./src/overlay.js",
   "./src/layout.js",
+  "./src/external-camera.js",
 ];
 
 self.addEventListener("install", (event) => {
@@ -30,6 +31,7 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
+  if (new URL(event.request.url).pathname.startsWith("/external-camera/")) return;
   if (event.request.method !== "GET") {
     return;
   }

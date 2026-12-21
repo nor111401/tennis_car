@@ -1,7 +1,9 @@
 from pathlib import Path
+import contextlib
+import io
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -32,6 +34,22 @@ class YoloGeometryTests(unittest.TestCase):
         ball = balls[0]
         np.testing.assert_allclose([ball.x, ball.y, ball.width, ball.height, ball.confidence],
                                    [.4, .4, .2, .2, .9], atol=1e-6)
+
+    def test_1280_letterbox_and_boxes_map_back_to_same_full_frame(self):
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        tensor, geometry = prepare_frame(frame, (1280, 1280))
+        self.assertEqual(tensor.shape, (1, 3, 1280, 1280))
+        self.assertEqual((geometry.resized_width, geometry.resized_height, geometry.top), (1280, 720, 280))
+        raw = np.array([[[640, 640, 256, 144, .9], [640, 100, 20, 20, .99]]], np.float32)
+        balls = decode_output(raw, geometry, .5)
+        self.assertEqual(len(balls), 1)
+        np.testing.assert_allclose([balls[0].x, balls[0].y, balls[0].width, balls[0].height],
+                                   [.4, .4, .2, .2], atol=1e-6)
+
+    def test_invalid_input_size_fails_before_loading_model(self):
+        for size in (0, 319, 641, 2080, 640.0, True):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "Input size"):
+                YoloTennisDetector(input_size=size)
 
     def test_padding_only_nan_negative_and_invalid_scores_are_rejected(self):
         rows = [[320, 20, 20, 20, .99], [320, 320, -10, 20, .9],
@@ -85,11 +103,80 @@ class LocalModelIntegrationTests(unittest.TestCase):
         from yolo_tennis_detector import MODEL_DIRECTORY
         if not (MODEL_DIRECTORY / MODELS["rjtpp"]["file"]).is_file():
             self.skipTest("Pinned model not downloaded")
-        detector = YoloTennisDetector(device="CPU")
-        result = detector.detect(np.zeros((360, 640, 3), np.uint8))
+        for requested, expected in ((None, 1280), (640, 640)):
+            with self.subTest(input_size=requested):
+                detector = YoloTennisDetector(device="CPU", input_size=requested)
+                result = detector.detect(np.zeros((1080, 1920, 3), np.uint8))
+                self.assertEqual(result.balls, ())
+                self.assertIn("CPU", result.device)
+                self.assertEqual(result.input_size, (expected, expected))
+                self.assertEqual(detector.confidence, .50)
+
+    def test_fixed_graph_rejects_incompatible_size_before_compile(self):
+        try:
+            import openvino as ov
+        except ImportError:
+            self.skipTest("OpenVINO absent; use .venv-yolo")
+        from yolo_tennis_detector import MODEL_DIRECTORY
+        path = MODEL_DIRECTORY / MODELS["rjtpp"]["file"]
+        if not path.is_file():
+            self.skipTest("Pinned model not downloaded")
+        model = ov.Core().read_model(str(path))
+        model.reshape({model.input().get_any_name(): [1, 3, 640, 640]})
+        core = Mock()
+        core.read_model.return_value = model
+        with patch("openvino.Core", return_value=core):
+            with self.assertRaisesRegex(ValueError, "fixed input 640x640"):
+                YoloTennisDetector(input_size=1280)
+        core.compile_model.assert_not_called()
+
+    def test_kjfk_pinned_graph_uses_960_and_clears_blank_frame(self):
+        from yolo_tennis_detector import MODEL_DIRECTORY
+        if not (MODEL_DIRECTORY / MODELS["kjfk"]["file"]).is_file():
+            self.skipTest("Optional KJFK ONNX not prepared")
+        try:
+            import openvino
+        except ImportError:
+            self.skipTest("OpenVINO absent; use .venv-yolo")
+        detector = YoloTennisDetector("kjfk", device="CPU")
+        result = detector.detect(np.zeros((1080, 1920, 3), np.uint8))
         self.assertEqual(result.balls, ())
-        self.assertIn("CPU", result.device)
-        self.assertEqual(result.input_size, (640, 640))
+        self.assertEqual(result.input_size, (960, 960))
+        self.assertEqual(result.model_name, "KJFK YOLOv8m")
+        self.assertEqual(detector.confidence, .50)
+
+
+class CameraArgumentTests(unittest.TestCase):
+    def test_kjfk_selection_keeps_fifty_percent_threshold(self):
+        from rtsp_tennis_camera import parse_args
+        args = parse_args(["--detector", "kjfk"])
+        self.assertEqual(args.detector, "kjfk")
+        self.assertEqual(args.confidence, .50)
+        self.assertIsNone(args.input_size)
+
+    def test_onnx_downloader_defaults_do_not_include_local_export(self):
+        from download_tennis_models import main
+        with patch("download_tennis_models.download_model") as download:
+            self.assertEqual(main([]), 0)
+        self.assertEqual([call.args[0] for call in download.call_args_list], ["rjtpp", "camthink"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main(["kjfk"])
+
+    def test_size_options_keep_confidence_at_fifty_percent(self):
+        from rtsp_tennis_camera import parse_args
+        for arguments, size in (([], None), (["--input-size", "1280"], 1280),
+                                (["--input-size", "640"], 640)):
+            args = parse_args(arguments)
+            self.assertEqual(args.input_size, size)
+            self.assertEqual(args.confidence, .50)
+
+    def test_invalid_or_legacy_input_size_is_rejected(self):
+        from rtsp_tennis_camera import parse_args
+        for arguments in (["--input-size", "641"], ["--input-size", "2080"],
+                          ["--detector", "legacy", "--input-size", "1280"]):
+            with self.subTest(arguments=arguments), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_args(arguments)
 
 
 if __name__ == "__main__":

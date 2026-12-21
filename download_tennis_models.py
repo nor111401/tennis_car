@@ -10,6 +10,8 @@ from yolo_tennis_detector import MODELS, MODEL_DIRECTORY
 
 def download_model(name):
     specification = MODELS[name]
+    if not specification.get("url"):
+        raise ValueError("KJFK is exported locally; run prepare_tennis_yolov8m.py in the export environment")
     destination = MODEL_DIRECTORY / specification["file"]
     if destination.exists():
         if hashlib.sha256(destination.read_bytes()).hexdigest() != specification["sha256"]:
@@ -42,12 +44,14 @@ def download_model(name):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("models", nargs="*", metavar="MODEL", help="rjtpp / camthink; default: both")
+    parser.add_argument("models", nargs="*", metavar="MODEL", help="rjtpp / camthink; KJFK uses prepare_tennis_yolov8m.py")
     args = parser.parse_args(argv)
     if any(name not in MODELS for name in args.models):
         parser.error("model must be rjtpp or camthink")
+    if any(not MODELS[name].get("url") for name in args.models):
+        parser.error("KJFK requires local export: run prepare_tennis_yolov8m.py in the export environment")
     try:
-        for name in args.models or MODELS:
+        for name in args.models or [name for name, spec in MODELS.items() if spec.get("url")]:
             download_model(name)
     except (OSError, ValueError) as exc:
         # A vendor redirect exception may contain temporary authentication URLs.
