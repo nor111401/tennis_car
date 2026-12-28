@@ -1,3 +1,4 @@
 fastapi>=0.116,<1.0
 uvicorn>=0.35,<1.0
 websockets>=15,<17
+smbus2>=0.4; sys_platform == "linux"

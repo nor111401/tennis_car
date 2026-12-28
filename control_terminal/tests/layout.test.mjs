@@ -11,8 +11,8 @@ test("legacy square camera frame is not stretched or cropped", () => {
 test("wide camera frames keep their natural aspect", () => {
   assert.equal(getCameraAspect(1280, 720), 16 / 9);
 });
-test("before decoding and with invalid sizes, default to 4:3", () => {
+test("before decoding and with invalid sizes, default to 16:9", () => {
   for (const args of [[0, 0], [100, 0], [-1, 100], [NaN, 100], [100, Infinity]]) {
-    assert.equal(getCameraAspect(...args), 4 / 3);
+    assert.equal(getCameraAspect(...args), 16 / 9);
   }
 });

@@ -90,9 +90,9 @@ class MotorConfig:
     lost_search_enabled: bool = True
     lost_search_delay: float = 2.0
     search_speed_delta: int = 1000
-    search_turn_time_ms: int = 500
-    # Estimated from the reported old 6-step / 120-degree scan; calibrate on the vehicle.
-    search_steps_per_revolution: int = 18
+    search_turn_time_ms: int = 1000
+    # Nominal sweep: nine 1 s pulses replace eighteen 0.5 s pulses.
+    search_steps_per_revolution: int = 9
     search_observe_seconds: float = 0.80
 
     @classmethod
@@ -161,11 +161,11 @@ class MotorConfig:
             ),
             search_turn_time_ms=_env_int(
                 "TENNIS_SEARCH_TURN_MS",
-                500,
+                cls.search_turn_time_ms,
             ),
             search_steps_per_revolution=_env_int(
                 "TENNIS_SEARCH_STEPS_PER_REVOLUTION",
-                18,
+                cls.search_steps_per_revolution,
             ),
             search_observe_seconds=_env_float(
                 "TENNIS_SEARCH_OBSERVE_SECONDS",
@@ -300,6 +300,10 @@ class PosixUart:
             self._fd = -1
             raise
 
+    def read_available(self) -> bytes:
+        # Raw mode above sets VMIN=VTIME=0, so an empty RX returns immediately.
+        return os.read(self._fd, 4096)
+
     def write(self, data: bytes) -> None:
         if self._fd < 0:
             raise RuntimeError("UART is closed")
@@ -420,6 +424,34 @@ class MotorController:
     @classmethod
     def from_environment(cls) -> "MotorController":
         return cls(MotorConfig.from_environment())
+
+    def read_available(self) -> bytes:
+        reader = getattr(self._transport, "read_available", None)
+        return reader() if reader is not None else b""
+
+    def reverse_from_station(self) -> Motion:
+        self.stop(force=True)
+        self._set_motion(Motion.REVERSE, speed_delta=900, command_time_ms=1000, force=True)
+        return Motion.REVERSE
+
+    def search_after_departure(self) -> Motion:
+        self.stop(force=True)
+        now = self._clock()
+        self._lost_since = now - self.config.lost_search_delay
+        self._set_search_phase(SearchPhase.WAITING)
+        return self._update_lost_search()
+
+    def drive_home(self, motion: Motion, pulse_ms: int) -> Motion:
+        if motion is Motion.STOP:
+            self.stop()
+        elif motion in (Motion.FORWARD, Motion.TURN_LEFT, Motion.TURN_RIGHT) and 1 <= pulse_ms <= 200:
+            if self.motion is not motion or self._clock() - self._last_send >= pulse_ms / 2000:
+                delta = 600 if motion is Motion.FORWARD else 800
+                self._set_motion(motion, speed_delta=min(delta, self.config.speed_delta),
+                                 command_time_ms=pulse_ms, force=True)
+        else:
+            raise ValueError("invalid return motion")
+        return motion
 
     @property
     def motion(self) -> Motion | None:

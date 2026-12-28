@@ -9,6 +9,10 @@ import subprocess
 from threading import Condition, Event, Lock, Thread
 import time
 
+from camera_profile import CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS, capture_frame, configure_camera, open_csi_camera
+
+from .gyro import sample_gyro
+from .homing import Station
 from .core import GatewayMode, GatewayMotion, RobotGatewayCore, TaskMode
 from .obstacle import ObstacleGuard, UltrasonicSampler
 from .pickup_sensor import InfraredSample, InfraredSampler, PickupFeedback
@@ -25,9 +29,9 @@ def _env_bool(name: str, default: bool = False) -> bool:
 @dataclass(frozen=True)
 class RuntimeSettings:
     camera_enabled: bool = False
-    camera_width: int = 960
-    camera_height: int = 720
-    camera_fps: float = 30.0
+    camera_width: int = CAMERA_WIDTH
+    camera_height: int = CAMERA_HEIGHT
+    camera_fps: float = CAMERA_FPS
     video_fps: float = 15.0
     jpeg_quality: int = 78
     motor_output_enabled: bool = False
@@ -43,6 +47,7 @@ class RuntimeSettings:
     pickup_sensor_debounce_seconds: float = 0.02
     pickup_sensor_timeout_seconds: float = 5.0
     boot_mode: GatewayMode = GatewayMode.AUTO
+    gyro_enabled: bool = False
 
     @classmethod
     def from_environment(cls) -> "RuntimeSettings":
@@ -60,18 +65,19 @@ class RuntimeSettings:
             raise ValueError("TENNIS_GATEWAY_BOOT_MODE must be AUTO or PAUSED")
 
         settings = cls(
+            gyro_enabled=_env_bool("TENNIS_GYRO_ENABLE"),
             camera_enabled=_env_bool("TENNIS_GATEWAY_CAMERA_ENABLE"),
             camera_width=int(os.environ.get(
                 "TENNIS_GATEWAY_CAMERA_WIDTH",
-                "960",
+                str(CAMERA_WIDTH),
             )),
             camera_height=int(os.environ.get(
                 "TENNIS_GATEWAY_CAMERA_HEIGHT",
-                "720",
+                str(CAMERA_HEIGHT),
             )),
             camera_fps=float(os.environ.get(
                 "TENNIS_GATEWAY_CAMERA_FPS",
-                "30",
+                str(CAMERA_FPS),
             )),
             video_fps=float(os.environ.get("TENNIS_GATEWAY_VIDEO_FPS", "15")),
             jpeg_quality=int(os.environ.get("TENNIS_GATEWAY_JPEG_QUALITY", "78")),
@@ -164,12 +170,16 @@ class LatestJpegFrame:
     ) -> tuple[int, bytes, float] | None:
         with self._condition:
             self._condition.wait_for(
-                lambda: self._closed or self._sequence > sequence,
+                lambda: self._closed or (self._jpeg is not None and self._sequence > sequence),
                 timeout=max(0.0, timeout),
             )
             if self._closed or self._sequence <= sequence or self._jpeg is None:
                 return None
             return self._sequence, self._jpeg, self._captured_at
+
+    def discard(self) -> None:
+        with self._condition:
+            self._jpeg = None
 
     def close(self) -> None:
         with self._condition:
@@ -237,6 +247,11 @@ class RobotRuntime:
         if self._threads:
             return
         self._stop_event.clear()
+        if self.settings.gyro_enabled:
+            worker = Thread(target=sample_gyro, args=(self.core, self._stop_event),
+                            name="tennis-gyro", daemon=True)
+            self._threads.append(worker)
+            worker.start()
         if self._obstacle_sampler is not None:
             self._obstacle_sampler.start()
         if self._pickup_sampler is not None:
@@ -379,14 +394,16 @@ class RobotRuntime:
             )
 
     def _vision_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._camera_session()
+            self._stop_event.wait(2.0)
+
+    def _camera_session(self) -> None:
         camera = None
-        camera_started = False
         try:
             import cv2
-            from picamera2 import Picamera2
 
             from tennis_ball_rpi import (
-                CAMERA_SHARPNESS,
                 DIGITAL_ZOOM,
                 DISPLAY_MAX_SIZE,
                 FILTER_CONFIG,
@@ -394,29 +411,16 @@ class RobotRuntime:
                 TargetConfirmation,
                 apply_center_zoom,
                 build_runner_context,
-                center_crop_square,
+                prepare_inference,
                 process_bounding_boxes,
                 process_classification,
                 resize_for_display,
             )
 
-            camera = Picamera2()
-            camera.configure(camera.create_video_configuration(
-                main={
-                    "size": (
-                        self.settings.camera_width,
-                        self.settings.camera_height,
-                    ),
-                    "format": "RGB888",
-                },
-                controls={
-                    "FrameRate": self.settings.camera_fps,
-                    "Sharpness": CAMERA_SHARPNESS,
-                },
-                buffer_count=4,
-            ))
+            camera = open_csi_camera()
+            configure_camera(camera, self.settings.camera_width, self.settings.camera_height,
+                             self.settings.camera_fps)
             camera.start()
-            camera_started = True
             time.sleep(1.0)
 
             target_confirmation = TargetConfirmation(
@@ -439,15 +443,22 @@ class RobotRuntime:
 
                 while not self._stop_event.is_set():
                     captured_at = time.monotonic()
-                    frame_bgr = camera.capture_array()
+                    frame_bgr = capture_frame(camera)
                     frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                     inference_rgb = apply_center_zoom(frame_rgb, DIGITAL_ZOOM)
-                    features, _ = runner.get_features_from_image(inference_rgb)
-                    preview_rgb = center_crop_square(inference_rgb)
-                    video_layout = camera_video_layout(
-                        inference_rgb.shape[1], inference_rgb.shape[0], DISPLAY_MAX_SIZE,
-                    )
-                    result = runner.classify(features)
+                    square_layout = None
+                    if self.core.control_snapshot()["mode"] is GatewayMode.RETURNING:
+                        preview_rgb = inference_rgb
+                        result = {}
+                        if last_vision_status != "NO_TARGET_GEOMETRY":
+                            target_tracker = MultiBallTracker()
+                    else:
+                        features, preview_rgb = prepare_inference(runner, inference_rgb)
+                        if preview_rgb is not inference_rgb:
+                            square_layout = camera_video_layout(
+                                inference_rgb.shape[1], inference_rgb.shape[0], DISPLAY_MAX_SIZE,
+                            )
+                        result = runner.classify(features)
                     result_data = result.get("result", {})
 
                     if "bounding_boxes" in result_data:
@@ -529,13 +540,14 @@ class RobotRuntime:
                         ball_height=details["ball_height"],
                         camera_fps=fps,
                         inference_ms=inference_ms,
-                        video_inference_region=video_layout["region"],
+                        video_inference_region=(square_layout["region"] if square_layout else
+                                                {"x": 0, "y": 0, "width": 1, "height": 1}),
                     )
 
                     if now - last_video_at >= minimum_video_period:
-                        video_display = compose_camera_video(
-                            inference_rgb, display, cv2, video_layout,
-                        )
+                        video_display = display
+                        if square_layout:
+                            video_display = compose_camera_video(inference_rgb, display, cv2, square_layout)
                         self._draw_gateway_status(video_display, cv2)
                         encoded, jpeg = cv2.imencode(
                             ".jpg",
@@ -548,16 +560,17 @@ class RobotRuntime:
                         last_video_at = now
 
         except Exception as exc:
-            self.core.report_runtime_error(
-                f"camera runtime: {type(exc).__name__}: {exc}",
-                camera_failed=True,
-            )
+            message = f"camera runtime: {type(exc).__name__}: {exc}"
+            self._set_observation(TrackingObservation())
+            self.frames.discard()
+            self.core.report_runtime_error(message, camera_failed=True)
+            print(message)
         finally:
-            if camera_started and camera is not None:
+            if camera is not None:
                 try:
-                    camera.stop()
-                except Exception:
-                    pass
+                    camera.close()
+                except Exception as exc:
+                    print(f"Camera close failed: {exc}")
 
     def _draw_gateway_status(self, display, cv2) -> None:
         snapshot = self.core.control_snapshot()
@@ -596,9 +609,13 @@ class RobotRuntime:
             }
             gateway_map = {value: key for key, value in motion_map.items()}
             obstacle_resume_after = 0.0
+            previous_mode = None
 
             while not self._stop_event.is_set():
                 self.core.tick()
+                data = controller.read_available()
+                if data:
+                    self.core.update_uwb(data)
                 snapshot = self.core.control_snapshot()
                 mode = snapshot["mode"]
                 observation = self._get_observation()
@@ -613,12 +630,39 @@ class RobotRuntime:
                 if mode is not GatewayMode.AUTO and snapshot["task_mode"] is not TaskMode.PICKUP:
                     self._cancel_pickup_feedback()
 
+                if mode is GatewayMode.RETURNING or snapshot.get("departing"):
+                    obstacle = self._obstacle_sampler.snapshot() if self._obstacle_sampler else None
+                    blocked = (not observation.valid or now - observation.captured_at > self.MAX_OBSERVATION_AGE_SECONDS
+                               or (obstacle is not None and (obstacle.error or obstacle.distance_cm is None
+                                   or now - obstacle.captured_at > .5
+                                   or obstacle.distance_cm <= self.settings.obstacle_enter_cm)))
+
                 if snapshot["emergency_stop"]:
                     self._cancel_pickup_feedback()
                     self._obstacle_guard.reset()
                     actual = Motion.STOP
                     controller.stop()
                     search_phase = "EMERGENCY_STOP"
+                elif mode is GatewayMode.RETURNING:
+                    if previous_mode is not GatewayMode.RETURNING:
+                        controller.stop(force=True)
+                    motion = Motion(self.core.home_motion(blocked))
+                    actual = controller.drive_home(motion, Station.PULSE_MS)
+                    search_phase = "RETURN TO BASE"
+                elif snapshot.get("departing") and mode is GatewayMode.AUTO:
+                    step = self.core.departure_step(blocked)
+                    search_phase = "离站倒车"
+                    if step == "START":
+                        actual = controller.reverse_from_station()
+                    elif step == "HOLD":
+                        actual = Motion.REVERSE
+                    elif step == "SEARCH":
+                        actual = controller.search_after_departure()
+                        search_phase = controller.search_status
+                    else:
+                        controller.stop()
+                        actual = Motion.STOP
+                        search_phase = "离站已停止"
                 elif mode is GatewayMode.AUTO:
                     observation_age = time.monotonic() - observation.captured_at
                     if not observation.valid or observation_age > self.MAX_OBSERVATION_AGE_SECONDS:
@@ -702,6 +746,7 @@ class RobotRuntime:
                         feedback_phase = self._feedback_check(controller, sensor, now, manual=True)
                         search_phase = feedback_phase or "PICKUP SENSOR WAIT"
 
+                previous_mode = mode
                 self.core.update_runtime_motion(
                     gateway_map[actual],
                     search_phase=search_phase,

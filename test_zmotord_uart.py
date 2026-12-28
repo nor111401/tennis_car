@@ -76,8 +76,8 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(MotorConfig().aim_settle_seconds, 0.15)
         self.assertEqual(MotorConfig().lost_search_delay, 2.0)
         self.assertEqual(MotorConfig().search_speed_delta, 1000)
-        self.assertEqual(MotorConfig().search_turn_time_ms, 500)
-        self.assertEqual(MotorConfig().search_steps_per_revolution, 18)
+        self.assertEqual(MotorConfig().search_turn_time_ms, 1000)
+        self.assertEqual(MotorConfig().search_steps_per_revolution, 9)
         self.assertEqual(MotorConfig().search_observe_seconds, 0.80)
 
     def test_pickup_open_time_cannot_be_shorter_than_drive_or_over_five_seconds(self) -> None:
@@ -502,10 +502,10 @@ class CommandTests(unittest.TestCase):
 
         self.assertEqual(
             transport.writes,
-            commands_for_motion(Motion.TURN_LEFT, 1000, 500),
+            commands_for_motion(Motion.TURN_LEFT, 1000, 1000),
         )
         self.assertEqual(controller.search_phase, SearchPhase.SWEEP_TURN)
-        self.assertEqual(controller.search_status, "SWEEP TURN 1/18")
+        self.assertEqual(controller.search_status, "SWEEP TURN 1/9")
         controller.close()
 
     def test_lost_search_sweeps_one_direction_for_a_full_configured_revolution(self) -> None:
@@ -522,21 +522,21 @@ class CommandTests(unittest.TestCase):
         clock.advance(2.0)
         controller.update("LOST")
 
-        for step in range(18):
-            clock.advance(0.501)
+        for step in range(9):
+            clock.advance(1.001)
             controller.update("LOST")
             self.assertEqual(controller.search_phase, SearchPhase.SWEEP_OBSERVE)
             self.assertEqual(controller.motion, Motion.STOP)
             clock.advance(0.801)
             controller.update("LOST")
-            if step < 17:
+            if step < 8:
                 self.assertEqual(controller.search_phase, SearchPhase.SWEEP_TURN)
-                self.assertEqual(controller.search_status, f"SWEEP TURN {step + 2}/18")
+                self.assertEqual(controller.search_status, f"SWEEP TURN {step + 2}/9")
 
         stop_command = commands_for_motion(Motion.STOP, 0, 0)
         expected = []
-        for _ in range(18):
-            expected.extend(commands_for_motion(Motion.TURN_LEFT, 1000, 500))
+        for _ in range(9):
+            expected.extend(commands_for_motion(Motion.TURN_LEFT, 1000, 1000))
             expected.extend(stop_command)
         self.assertEqual(transport.writes, expected)
         self.assertEqual(controller.search_phase, SearchPhase.WAITING)
@@ -580,10 +580,11 @@ class CommandTests(unittest.TestCase):
         controller.update("LOST")
         clock.advance(2.0)
         controller.update("LOST")
+        clock.advance(0.75)
         controller.update("CENTER", area_ratio=0.10, target_x=0.50)
 
         expected = [
-            *commands_for_motion(Motion.TURN_LEFT, 1000, 500),
+            *commands_for_motion(Motion.TURN_LEFT, 1000, 1000),
             *commands_for_motion(Motion.STOP, 0, 0),
             *commands_for_motion(Motion.FORWARD, 1000, 850),
         ]

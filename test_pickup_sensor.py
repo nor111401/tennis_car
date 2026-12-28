@@ -259,7 +259,7 @@ class PickupSensorRuntimeTests(unittest.TestCase):
             self.assertEqual(record["taskMode"], "PICKUP")
             self.assertEqual(record["pickupResult"], "WAITING")
         self.assertEqual(records[-1]["pickupResult"], "TIMEOUT")
-        self.assertEqual(records[-1]["mode"], "PAUSED")
+        self.assertEqual(records[-1]["mode"], "AUTO")
         self.assertEqual(records[-1]["taskMode"], "TRACKING")
 
     def test_read_failure_or_stale_sample_cancels_collection_and_pauses(self):
@@ -310,7 +310,7 @@ class PickupSensorRuntimeTests(unittest.TestCase):
         records = self.run_ticks([(4.8, 1, 1, 104.75, None), (.2, 0, 1, 104.75, None)])
         self.assertEqual(records[1]["pickupResult"], "SETTLING")
         self.assertEqual(records[2]["pickupResult"], "TIMEOUT")
-        self.assertEqual(records[2]["mode"], "PAUSED")
+        self.assertEqual(records[2]["mode"], "AUTO")
 
     def test_manual_and_paused_pickup_also_finish_from_feedback(self):
         for mode in (GatewayMode.MANUAL, GatewayMode.PAUSED):

@@ -1,8 +1,8 @@
 # 网球小车项目状态与架构回溯
 
-Last updated：2026-11-19（Asia/Shanghai；整理全部项目改动提交Git，外置RTSP/YOLO及小车现场验收边界保持原记录）
+Last updated：2026-11-24（Asia/Shanghai）。已部署 I²C FIFO 计数读取瞬断重试。已部署 FIFO 溢出恢复修复和初始化按钮条件提示。UWB 初始化和返程已改为使用最新一帧有效距离与角度。已部署陀螺仪 FIFO 采样修复，返程因采样中断失去参考时显示具体原因。已部署自动收球超时后继续搜球、返程优先接管。实车已部署示意图确认初始化、固定基站元件面朝下、初始化后直接切 AUTO 倒车离站、连续返程、1 m 对齐和 20 cm 停车逻辑。树莓派网页入口为 `http://192.168.126.9:4173/`，控制与视频网关使用 8765 端口。停车状态的在线验证通过，离站和进站轨迹仍待场地实测。
 
-Repository：`D:\code\python\tennis`，Git 分支 `main`；远程`origin`为
+Repository：`D:\liugensheng\tennis`，Git 分支 `main`；远程`origin`为
 `https://github.com/nor111401/tennis_car.git`（用户2026-10-07指定）。
 
 历史版本快照标签：`midtest_stable`，用于保存方向记忆搜索实现前的基线。
@@ -62,17 +62,38 @@ Repository：`D:\code\python\tennis`，Git 分支 `main`；远程`origin`为
 
 ## 2. 已知硬件与系统
 
+- 初始化完成后直接点自动追球，离站倒车一次（PWM 2400/600，1秒），随后开始旋转搜索。返程期间视频正常采集，网球识别暂停。
+- GC-P2304-GS-2 V1.4 基站角色1、本机0001、目标槽0000/0002/0003；MK8000STR3.9-GC V1.3.2 标签角色0、本机0000、目标基站0001。两端网络0、周期5（50ms）、115200 8N1、功率等级4。基站水平固定，用户确认元件面朝下。标签自身的 GPIO17（第21脚）拉高或悬空进入跟随模式，标签TX接树莓派GPIO15/物理10，共地。车控继续独占TX，网关沿用同一串口描述符，VMIN/VTIME=0读取RX；帧头F0 06、10字节定长、尾AA。网页显示原始字节、对端ID、小端cm、有符号角度、RSSI。实车已收到基站0001的帧。
+- 网页在基站附近、车头正对基站时初始化，记录距离、标签角、陀螺仪航向和基站正反面。返程相对车头偏差为“带朝向符号的UWB角变化减车头航向变化”，环绕到±180°，朝下时符号为负。返程可从任一正常工作模式直接接管；持有控制权且无急停时先中断当前动作。无初始化参考则停车提示，有参考则停车等待定位、底盘及机构输出低，最多3秒。本地连续返程指令限时180ms，约90ms续发；1米范围内对齐初始化射线，再转向基站直行；最新有效帧测距≤20cm即停车。参照失效或基站挪动后需重新初始化。近场误差、天线偏置、车身惯性都会影响物理停车位置；默认超声关闭。
 - 主控：Raspberry Pi 4。
 - 原 SD 卡槽已物理脱落，当前从 USB 3.x U 盘启动；不要依赖 SD 卡恢复方案。
 - 系统：Raspberry Pi OS，SSH 标识曾显示 Debian 13/Trixie、OpenSSH 10。
 - 用户：`pi`。密码、私钥和访问令牌不得写入仓库。
+- 2026-11-21 在新 WLAN 上通过 SSH 实测树莓派地址为 `192.168.126.9/24`。本机 CSI 摄像头为
+  IMX708。树莓派 `/boot/firmware/config.txt` 的全局设置为 `camera_auto_detect=0` 和
+  `dtoverlay=imx708`，每次启动由固件显式加载。该设置针对当前模组，更换型号时需重新配置。
 - 主机地址由 DHCP 分配；2026-10-05当前地址为`10.23.90.9`，此前使用过
   `10.183.95.9`和`192.168.0.108`，不能作为长期固定地址依赖。
   2026-10-18实连地址为`10.118.160.9`（已有SSH主机身份匹配），仍不是固定地址。
 - 项目远端目录：`/home/pi/tennis`。
-- 摄像头：Picamera2；独立脚本默认采集1296×972、40FPS，常驻网关当前由硬件缩放直接输出
-  960×720、30FPS、Sharpness 2.0，识别使用中间720×720正方形区域；新视频保留数字变焦后
-  的完整矩形视野，最长边不超过640像素（默认640×480），两侧新增画面不参与识别/控制。
+- 摄像头：IMX708 原生 4608×2592；网关、独立识别及训练采集共用 `camera_profile.py`。
+  默认采用全视场 2304×1296 读出，ISP 输出 1280×720 RGB888，目标采集率 30 FPS，
+  Sharpness 2.0；镜头提供 AfMode 时启用连续自动对焦。正式 NPZ 对完整 1280×720 图像
+  生成候选和跟踪目标，网页同尺寸 JPEG，videoInferenceRegion 为 (0,0,1,1)。
+  方向偏差、收球对准、距离面积与最小球像素门槛以原有效短边为尺度；
+  居中绿色覆盖的过近保护仍检查正前方，左右两侧的球可触发转向。
+  更换镜头后仍需用真球复核远近识别与下沿 0.80 对应的实际收球距离。
+- 2026-11-21 后续现场故障：网关开机 PAUSED；15:52:45 内核欠压，15:52:48 CSI 停止出帧。
+  重启后读取 IMX708 chip ID 失败（-5），rpicam 当时未列出设备。
+  16:04 后另一次启动 throttled=0x0，停网关用官方工具拍照仍无设备；两次驱动重探测均未读到芯片 ID。
+  应用枚举 CSI 设备并优先选择 IMX708，空列表不构造相机；网页从遥测显示摄像头错误，有新画面后订阅视频。
+  需要断电检查供电、CSI 排线两端及卡扣后复验，供电与排线的因果关系未确定。
+  网关采集等待上限 2 秒，出错时清除旧帧与目标，AUTO/MANUAL 转 PAUSED，
+  保留急停；单独释放、重新打开相机，新帧成功后恢复遥测，驾驶模式须重新选择。
+- 16:16 后设备重新枚举。16:18 起 Edge 实机读帧 4 分钟，共 1835 帧，曾中断约 22 秒后自动恢复；16:22 又出现 CSI 超时。采集稳定性仍未通过。
+- 车头相对航向使用 I²C0 的 MPU6050/MPU6500。SDA0/BCM0/物理27、SCL0/BCM1/物理28，3.3V 总线电平，共地。/dev/i2c-0 仅探测地址 0x68/0x69，核对寄存器 0x75 后配置。实车在 0x68 读到 ID 0x70（MPU6500），MPU6050 对应 ID 0x68。
+- 配置 50Hz、加速度 ±2g、角速度 ±2000°/s。芯片 FIFO 缓存加速度和角速度，主机按采样顺序补读，缓存溢出或真实采样中断时原航向失效。服务首次在 PAUSED、STOP、追踪输出低时自动采集至少 2 秒连续静止样本，估计三轴零偏和固定安装下的竖直方向；平地行驶时将角速度沿该轴投影，按单调时间积分，归零时为 0°、向右为正。该数据用于车头方向显示，追球仍由视觉管理。
+- 网页接管后点“静止校准并归零”可重设参考。校准期间车辆停车，显式校准失去租约即取消，15 秒取不到稳定窗口即结束。航向参考只在本次服务进程有效；超过 250ms 断档、I/O 错误或超量程会令已有参考失效。温漂和积分漂移会影响长期精度；稳定的小角速度与零偏无法仅靠静止判定区分。安装需牢固，校准时车辆应停放在水平地面。
 - UART：`/dev/serial0 -> /dev/ttyS0`，115200 baud；串口登录控制台已关闭，UART已开启，
   `pi` 属于 `dialout`。
 - 追踪/捡球信号选用 BCM17（40针排针物理11），与 UART BCM14/15（物理8/10）不冲突；
@@ -114,6 +135,10 @@ Repository：`D:\code\python\tennis`，Git 分支 `main`；远程`origin`为
 
 | 路径 | 作用 |
 |---|---|
+| `robot_gateway/gyro.py`、`test_gyro.py` | MPU6050/6500 采样、静止校准、相对航向及回归测试 |
+| `deploy/tennis-robot-gateway-gyro.conf` | 本车持久启用陀螺仪，追加 i2c 组权限 |
+| `stm32f407_mmc5983ma/` | 独立台架固件；STM32F407ZGT6 以 PB6/PB7 读 MMC5983MA 原始三轴数据，PA9 以 115200 8N1 输出；已烧录，串口及传感器待实测 |
+| `camera_profile.py` | 车载 CSI 模式、输出尺寸及连续自动对焦配置 |
 | `tennis_ball_rpi.py` | Raspberry Pi 主循环、摄像头、推理、显示和自动电机调用 |
 | `rtsp_tennis_camera.py` | Windows RTSP网球检测窗口、取流/检测线程、性能叠加与断流重连 |
 | `rtsp_tennis_detector.py` | 现有NPZ网球模型的完整矩形画面适配器，仅图像处理，不导入电机模块 |
@@ -161,7 +186,7 @@ Repository：`D:\code\python\tennis`，Git 分支 `main`；远程`origin`为
 ```text
 Picamera2 RGB888画面
 → 可选中心数字变焦
-→ 正方形中心裁剪
+→ 正式本地模型使用完整矩形；可选旧版 .eim 模型按其输入要求裁中央方形
 → HSV颜色候选框
 → 扩展候选裁剪
 → HOG/颜色/纹理特征逻辑回归验证
@@ -312,7 +337,7 @@ PWM中值1500，合法范围500～2500。当前仅支持：
   不再用画面中间1/3宽区直接放行。网关传入画面时间戳，
   同一旧画面不会重复转向。上述默认值可通过`TENNIS_AIM_DEADBAND`、
   `TENNIS_AIM_TURN_MIN_MS`、`TENNIS_AIM_TURN_MAX_MS`和`TENNIS_AIM_SETTLE_SECONDS`调节。
-  这些脉冲只影响可见球对准，不改手动驾驶或丢球搜索T500。
+  这些脉冲只影响可见球对准，独立于手动驾驶和丢球搜索T1000。
 - `close_area_ratio=0.44`，尚未收集时目标轮廓面积达到画面44%则停车；收集中视觉过近不打断窗口。
 - 以下固定时长路径仅适用于`TENNIS_PICKUP_SENSOR_ENABLE=0`的兼容模式（本车已开启反馈）。
   已确认的可见球框下沿达到归一化高度0.80、球心在近区中心±0.15内且允许前进时，
@@ -343,12 +368,12 @@ PWM中值1500，合法范围500～2500。当前仅支持：
   若已按原上限到期停车，则仅继续机构，绝不重新前进。未触发时仍按原3秒上限停车。
   底盘到期但尚无反馈时只停车等待，机构不在3秒正常结束，
   而等待红外；`TENNIS_PICKUP_SENSOR_TIMEOUT_SECONDS`默认5、范围0.5～5秒为独立总上限。
-  超时为`TIMEOUT`，读取异常/超过0.25秒未更新为`SENSOR_ERROR`，都关闭机构并PAUSED，
+  超时为`TIMEOUT`，读取异常/超过0.25秒未更新为`SENSOR_ERROR`，均关闭机构；AUTO遇到TIMEOUT继续搜球，传感器故障仍暂停，
   不能当作成功；初始化/读取异常后采样线程退出，需排除故障并重启服务，重新人工选择
   模式；仅过期恢复后也不自动退出故障PAUSED。启动前无稳定低电平时AUTO保持STOP。
   MANUAL/PAUSED下有控制租约才能开启收集，同样受红外/总超时管理，确认收球后同时
   在延续750ms结束后清除当前运动请求；不放宽手动租约、急停或相机/避障优先级。
-  安全取消为`CANCELLED`；若750ms尚未结束就到5秒总上限，则`TIMEOUT`/PAUSED优先。
+  安全取消为`CANCELLED`；若750ms尚未结束就到5秒总上限，则按上述超时规则处理。
   遥测新增`pickupSensorEnabled/Pin/Online/Level/Error`、`pickupResult`，前端尚无专用状态卡。
   `TENNIS_PICKUP_SENSOR_DEBOUNCE_SECONDS`默认0.02、范围0.005～0.2；短于去抖/采样周期的
   脉冲可能漏检，须现场标定。断线若表现为低无法辨别，只能靠5秒上限停止，非硬件急停。
@@ -403,16 +428,16 @@ PWM中值1500，合法范围500～2500。当前仅支持：
 ## 8. 丢球分阶段搜索
 
 普通丢球连续2秒未识别到目标后（近球收集窗口结束后重新计时），小车以2500/500、
-T500向左原地转一小步并停车观察0.8秒；默认同方向重复18步，以覆盖约一整圈。第18步观察
+T1000向左原地转一步并停车观察0.8秒；默认同方向重复9步，以覆盖约一整圈。第9步观察
 完仍没有目标时，再停车等待2秒后重复。原先左转3步、退回、右转3步的局部扇形搜索已取消。
 
-默认18步是根据现场所述旧搜索约120°覆盖6个探测步而推算的初始值，并未测量单步实际角度。
-可用`TENNIS_LOST_SEARCH_DELAY_SECONDS`（默认2）、`TENNIS_SEARCH_TURN_MS`（默认500）、
-`TENNIS_SEARCH_STEPS_PER_REVOLUTION`（默认18）和`TENNIS_SEARCH_OBSERVE_SECONDS`（默认0.8）
-调整。UART没有编码器/陀螺仪反馈，不能保证精确360°；应在空旷场地测量一圈的实际步数。
+每步驱动时间相对原500ms加倍，每轮由18步减至9步，累计名义转向时间仍为9秒。
+可用`TENNIS_LOST_SEARCH_DELAY_SECONDS`（默认2）、`TENNIS_SEARCH_TURN_MS`（默认1000）、
+`TENNIS_SEARCH_STEPS_PER_REVOLUTION`（默认9）和`TENNIS_SEARCH_OBSERVE_SECONDS`（默认0.8）
+调整。搜索按时间发脉冲，实际步角取决于地面和电量，可用网页陀螺仪读数现场核对。
 任何阶段确认目标后都会取消搜索；若正在旋转，先强制发送STOP，再进入正常追球。
 相机画面超时、模式切换、急停等外部停车也清除当前搜索进度，恢复AUTO后重新等待2秒。
-界面状态显示`SWEEP TURN`/`SWEEP OBSERVE`和`1/18`等步数。
+界面状态显示`SWEEP TURN`/`SWEEP OBSERVE`和`1/9`等步数。
 
 当前帧主候选通过原有筛选但仍`VERIFYING`时，立即STOP并显示`TARGET VERIFY 1.0s`倒计时。
 重复候选、空帧或拒绝帧不刷新这1秒；连续3帧确认、且来自停车静置0.15秒后的新画面时，
@@ -438,11 +463,10 @@ T500向左原地转一小步并停车观察0.8秒；默认同方向重复18步�
 - 视频首帧后以`.video-placeholder[hidden] { display: none; }`明确隐藏占位层，避免
   原`display:grid`覆盖浏览器hidden默认规则后，浅色不透明背景遮住已解码的视频帧。
 - 当前工作区视频使用居中`object-fit:contain`完整显示，不拉伸或裁去画面边缘；
-  `layout.js`按实际视频宽高更新容器比例，保留原视频列宽，PWA缓存v17。
-  此显示修改此前未重新进行浏览器现场验收，不把旧v16 cover验证当作当前版本结果。
-  新网关仍发完整640×480视频，采集/识别不变；`ball*`相对方形识别区，
+  `layout.js`按实际视频宽高更新容器比例，保留原视频列宽，PWA缓存v26。
+  IMX708 网关默认发送完整1280×720视频；正式 NPZ 的 `ball*` 相对完整矩形画面，
   `videoInferenceRegion`先把绿框映射到完整视频，再按实际contain留白换算；旧方形视频缺失此字段时
-  仍按整个视频映射。侧边只供观察，显示几何不改变车辆控制坐标。
+  仍按整个视频映射。边缘检测参与追球，驾驶控制另行换算横向偏差和面积。
 - 追踪/捡球作业模式：MANUAL/PAUSED下取得控制权后可按按钮切换 BCM17 低/高电平；
   AUTO下按钮禁用，由网关在已确认可见球下沿达到0.80并对准时置高，默认
   未触发时直行最多3秒；本车红外反馈确认后延续750ms，正在前进才同步延续，已停不重启，
@@ -459,12 +483,12 @@ T500向左原地转一小步并停车观察0.8秒；默认同方向重复18步�
 - Node内置测试，无需安装npm第三方包。
 - 急停恢复交互：终端可触发服务端锁存急停；解除前必须先取得控制权，使用不阻塞控制心跳
   的网页确认框；解除后网关保持 `PAUSED`，终端需再次明确选择 `AUTO` 或 `MANUAL`。
-- 识别框叠加根据视频原始尺寸与当前object-fit（现为cover）换算坐标，匹配显示缩放/
+- 识别框叠加根据视频原始尺寸与当前object-fit（现为contain）换算坐标，匹配显示缩放/
   裁切；视频框裁边也裁掉画面外的目标框，不用显示坐标影响服务端识别或驾驶。
 - 视频 WebSocket 客户端在连接断开或连续3秒没有新帧时自动重连，并使用递增等待间隔，避免
   页面停留在最后一帧后只能手动重连。
-- 控制终端默认连接地址为现场树莓派`ws://10.183.95.9:8765/ws`；首次打开或检测到旧默认地址
-  `ws://192.168.0.108:8765/ws`时自动更新，用户自行填写的其他地址保持不变。PWA缓存当前v17。
+- 控制终端默认连接地址为现场树莓派`ws://192.168.126.9:8765/ws`；首次打开或检测到旧默认地址
+  `ws://192.168.0.108:8765/ws`或`ws://10.183.95.9:8765/ws`时自动更新，用户自行填写的其他地址保持不变。PWA缓存当前v26。
 - 强光补偿只在候选框附近连接高亮、低饱和区域，改善网球局部变白后轮廓不完整导致的漏识别，
   同时避免把全局白色背景加入候选；同一帧的颜色和高光掩膜只计算一次，候选附近没有高光
   时跳过局部连接；邻近判断使用距离变换代替尺寸随候选增长的大核膨胀，圆候选证据只在圆的
@@ -511,7 +535,7 @@ JPEG 帧；慢终端自动丢弃旧帧。识别框已经绘制到当前视频帧
 自动管理该引脚：已确认球可见且下沿达到0.80、在近区中心±0.15内允许前进时，
 立即进入PICKUP并开始最多3秒直行，可从近处起步，无需等待消失。2026-10-18本车启用
 红外后，高电平等到本轮新收球事件并延续750ms、或最多5秒；延续结束STOP并恢复TRACKING，
-超时/传感器故障则PAUSED。关闭红外才沿用固定3秒机构窗口。进入后忽略视觉目标变化，
+AUTO超时结束本次收集并继续，传感器故障则PAUSED。关闭红外才沿用固定3秒机构窗口。进入后忽略视觉目标变化，
 不重复触发同一近球；
 暂停、急停、相机异常、UART故障及已启用的避障仍立即取消。
 电机干运行或UART
@@ -572,7 +596,7 @@ PAUSED。尚未验证实车避障T200转向及清障恢复。
    停止并取消窗口与收集。超声不保证防撞；3秒不等于真实位移或已收集。
    红外新事件确认后保持750ms再STOP/结束收集，重复事件不可续期；若正在前进可跨原
    时限最多750ms（默认最多约3.75秒），已到期停车不得重新起步，5秒总上限仍优先。
-   反馈故障/过期或超时PAUSED，启动前已高不能算成功；旧固定时长
+   反馈故障/过期暂停，AUTO超时继续搜球，启动前已高不能算成功；旧固定时长
    仅在反馈关闭时适用。任何安全取消不得被传感器事件改写为成功或恢复运动。
 10. BCM17只能输出3.3V逻辑信号，外接控制端必须共地且不能向GPIO回灌高于3.3V的电压；不得
    将GPIO直接接电机、继电器线圈或其他超出引脚能力的负载。systemd启动前和退出后均尝试
@@ -580,7 +604,7 @@ PAUSED。尚未验证实车避障T200转向及清障恢复。
 11. 可见球小步对准每次转向后必须先停车并用转向结束后的新画面重新测量；新鲜近球观察
     进入放宽方向容差可提前STOP该次转向，但仍须静置并等待新帧。丢球、靠近停车、
     模式切换、相机超时和手动接管均可中断转向。对准脉冲默认不超过220ms，但实际角度未知。
-12. 丢球整圈搜索每个转向命令默认最长500ms，必须逐步STOP并观察；发现目标、相机超时、
+12. 丢球整圈搜索每个转向命令默认最长1000ms，必须逐步STOP并观察；发现目标、相机超时、
     模式切换或急停都要中断旋转。默认18步没有角度测量，不能声称已物理转过精确360°。
 13. HC-SR04启用前必须确认实物与宽电压资料一致、3.3V供电及Echo安全电平；未接线
     不得启用。AUTO在尚未测到近障碍时允许超范围/无回波继续寻球，但读数过期、Echo持续
@@ -938,7 +962,7 @@ TENNIS_MOTOR_ENABLE=1 python3 tennis_ball_rpi.py
    结束后同一近球保持STOP避免无限重复；没有入料反馈，此时需要新上方确认球或人工
    停车/模式切换才能重新触发。16:30:39旧日志未启动的原因是确认近球后形状拒绝清除
    准备，并非15%边界；旧0.5秒半球STOP容错已按用户要求整体移除。
-   丢球搜索转向脉冲现为500ms/步、同方向18步，每步后停车观察0.8秒。现场应先验证
+   丢球搜索转向脉冲现为1000ms/步、同方向9步，每步后停车观察0.8秒。现场应先验证
    转向方向、周围空间和单步角度，再标定整圈所需步数；没有角度反馈，不能当作精确360°旋转。
    2026-10-18在用户确认电机物理断电、接线/电压/极性后，已部署并持久启用BCM4红外
    反馈与5秒机构超时。停服输入12次均低，服务恢复后PAUSED、输入在线低、错误为空。
@@ -951,7 +975,7 @@ TENNIS_MOTOR_ENABLE=1 python3 tennis_ball_rpi.py
    网关。2026-09-30确认识别时缺少观测字段的崩溃已修复，线程通用自动恢复仍未实现。
 9. 可见球对准现在按画面误差闭环小步转向，但没有编码器/陀螺仪反馈；120～220ms脉冲在
    不同地面、电压和轮胎载荷下可能转得不够或仍有过冲，必须现场量测最短有效脉冲，不能
-   将画面居中视为精确车身角度。丢球搜索的500ms脉冲仍是独立的开环时序。
+   将画面居中视为精确车身角度。丢球搜索的1000ms脉冲仍是独立的开环时序。
 10. 最多1秒候选停车确认不会提高模型本身的暗光识别率；完全未通过筛选的球不会触发。
     2026-10-07现场球与木踢脚线/反光的颜色掩膜粘连，旧模型对局部球裁剪也低于门槛；
     新增局部分离及带显式背景负例的训练支持。修复不降低0.70全局门槛，也不绕过三帧确认。
@@ -973,6 +997,134 @@ TENNIS_MOTOR_ENABLE=1 python3 tennis_ball_rpi.py
     完全不依据前向距离决策，可能撞墙；务必在空旷有人看护的场地使用。
 
 ## 13. 变更记录
+
+- 2026-11-24 实车航向失效时留存 Errno 121 Remote I/O error，查询时陀螺仪已在线、UWB 有效，树莓派 throttled=0x0。具体失败寄存器和电气原因未知。读取非破坏性的 FIFO 计数出错最多重试两次，状态位或样本读取异常仍使航向失效，并记录故障阶段。部署备份 `/home/pi/tennis_backups/gyro-i2c-20261124-132614/original.tgz`。本机 `python -m unittest -q test_gyro test_station_return` 18/18；树莓派 `.venv-gateway/bin/python -m unittest discover -q` 218项，214通过，4项可选训练测试跳过。重启后暂停状态连续100条遥测航向有效；未测试电机转动时的总线信号或实车返程。
+
+- 2026-11-24 已部署返程 100 cm 对齐半径和 20 cm 到站阈值，沿用原有角度容差与 9 cm 径向余量。网页从网关遥测读取停车阈值。备份 `/home/pi/tennis_backups/return-radius-20261124-132210/original.tgz`。本地 `python -m unittest -q test_station_return` 10/10，覆盖 101/100 cm、21/20 cm 边界及多方向模拟返程。树莓派 `.venv-gateway/bin/python -m unittest discover -q` 运行 217 项，213 项通过，4 项可选训练测试跳过。重启后 /health 正常，未实车行驶。
+
+- 2026-11-24 修复陀螺仪 FIFO 重试循环：重设 FIFO 后、重新启用采集前读取并清除上次溢出中断。网页 v29 在初始化条件不足时显示原因。实车暂停时独占芯片复现缓冲区满（512 字节），恢复后连续读到 8 批样本。重启网关后连续 64 次遥测满足初始化硬件和停车条件，未代为申请控制或写入基站参考，未做行驶测试。备份 `/home/pi/tennis_backups/gyro-reset-20261124-131603/original.tgz`。本机 `python -m unittest -q test_gyro test_station_return` 17/17、网页 `npm.cmd run check` 及 `npm.cmd test` 23/23；树莓派 `.venv-gateway/bin/python -m unittest discover -q` 217项，213通过，4项可选训练测试跳过。
+
+- 2026-11-24 删除 UWB 多帧一致性门槛、离群筛选和均值，初始化、转向和停车直接采用 ID 0001 的最新完整有效帧。350ms 时效及帧值校验保留，单帧低值可触发到站。网页 v28 使用 homeDistanceCm；旧字段 homeFilteredCm 兼容返回同一原始距离。已部署，备份 `/home/pi/tennis_backups/uwb-raw-20261124-131216/original.tgz`。本地 `python -m unittest -q test_station_return test_gyro` 17/17，网页 `npm.cmd run check`、`npm.cmd test` 23/23；树莓派 `.venv-gateway/bin/python -m unittest discover -q` 共217项，213通过，4项可选训练测试跳过。网关暂停时50个不同帧计数的遥测读数均等于对应原始帧距离，网页缓存脚本已核对为v28。未进行实车行驶。
+
+- 2026-11-24 实车复核 UWB 在线、距离约 2 m，但航向为空且曾发生采样中断。改为 50 Hz FIFO 补读并扩大陀螺仪量程，保留真实丢样后停车和重新初始化保护；返程保留具体原因。旧版日志无法区分当时发生的中断类型。备份 `/home/pi/tennis_backups/fifo-20261124-130648/original.tgz`。本机 `python -m unittest -q test_gyro test_station_return` 17 项通过；树莓派 `.venv-gateway/bin/python -m unittest discover -q` 217 项，213 项通过、4 项可选训练测试跳过。重启后 PAUSED/STOP，连续 120 条只读遥测均有航向，UWB 和相机在线。车辆距基站约 2 m，未远程建立基站参考，实际行驶返程待现场验证。
+
+- 2026-11-24 修复两个工作模式切换。AUTO 收球红外超时保持 TIMEOUT 并继续追球，传感器故障仍暂停；返程可中断追球、收球、离站或人工驾驶。网页 v27 和网关已部署，备份在 `/home/pi/tennis_backups/priority-20261124-123734/original.tgz`。本地 `python -m unittest -q test_station_return test_pickup_sensor` 34 项通过，网页 `npm.cmd run check` 和 `npm.cmd test`（23/23）通过；实车 `.venv-gateway/bin/python -m unittest discover -q` 216 项中 212 项通过，4 项缺可选训练依赖跳过。部署后核对前后端文件哈希和 /health，PAUSED、视频就绪。未遥控行驶或做强光场地实测。
+
+- 2026-11-24 已部署到树莓派。旧网关文件和交接文档备份在 `/home/pi/tennis_backups/release-20261124-122602/original.tgz`。新增 `tennis-control-terminal.service` 提供独立静态网页，仅发布网页资源；该服务和网关均已启用开机自启并运行。树莓派 `.venv-gateway/bin/python -m unittest discover -q` 和 `-v` 均运行 215 项，211 项通过，4 项缺可选训练依赖跳过。电脑端 `npm.cmd run check` 和 `npm.cmd test`（23/23）通过。通过局域网 HTTP 核对首页、主脚本、缓存脚本和摆放图与本地哈希一致。认证遥测确认 PAUSED/STOP、GPIO 为 0、陀螺仪在线、UWB 帧数递增且有滤波距离；视频 WebSocket 连续解码四张 1280×720 JPEG，内容有更新。未执行实车运动测试或整机重启测试。
+
+- 2026-11-24（仅本地）：基站初始化成功后直接切 AUTO，一次性发送 DELTA=900/T1000 倒车，到时先 STOP，再立即进入既有旋转搜球。中途手动/暂停、返程、重新初始化、失去租约或急停会撤销离站流程。返程镜头继续采集和传视频，跳过网球模型推理，保留相机健康和已有定位/停车保护。本地 python -m unittest -q test_station_return test_gyro test_zmotord_uart test_pickup_reacquire test_pickup_sensor（78项通过）、py_compile 和 git diff --check 通过。未连接树莓派，实际倒车行程和返程视频待验证。
+
+- 2026-11-23：终端 v26 初始化区移至工作模式、人工驾驶上方；展示用户提供的摆放原图，确认后才发送初始化。车端固定元件面朝下，取消可选朝向。本地 python -m unittest -q test_station_return test_gyro（14项）、npm.cmd run check、npm.cmd test（23项）通过。使用 Chrome 检查桌面布局和示意图弹窗，未连接树莓派或部署。
+
+- 2026-11-23：本地网页 v25 将航向和基站合并在同一区域。接管并暂停、车头正对基站，点一键初始化；网关先清除旧基站参考，再估计陀螺仪零偏，成功时用当前稳定 UWB 数据记录新参考。取消、失去租约或校准失败均不建立参考。验证：python -m unittest -q test_station_return test_gyro test_zmotord_uart（43/43），npm.cmd test（23/23）、npm.cmd run check、git diff --check 通过；未连接树莓派，未部署或实车验证。
+
+- 2026-11-23（仅本地）：返程取消每步定时停车，以连续短时续发代替。60cm处引导车沿外围进入初始化进站射线，最后直行；移动中偏差超过20°才转向，校正到7°以内恢复前进。350ms内最近5次距离和环绕角分别按中位数筛除异常观测，至少3次一致才取均值。保留急停、失联、定位中断及无进展停车。
+  本地 `python -m unittest -q test_station_return test_gyro test_zmotord_uart test_pickup_reacquire` 52项通过，包含侧方、基站背面、角度跨界、离群距离、续发和10cm到站模拟。前端 `npm.cmd run check`、`npm.cmd test`（23/23）及 `git diff --check` 通过。按用户要求未连接树莓派，树莓派回归、实际停车误差及长距离行驶未测。
+
+- 2026-11-22：车载标签的 TX 已接树莓派 RX。网关复用底盘串口描述符，以115200 8N1接收并在网页显示实际UWB帧。增加水平基站朝向选择（用户确认元件面朝下）、初始化、返回及取消。以初始车头指向基站校正陀螺仪与UWB角度，返程只向前或短步转向。超过350ms无稳定UWB数据、陀螺仪失效、运行条件失效、控制租约丢失、取消或急停均停止；若启用超声，则近障碍或超声失效也会停止。10秒无进展、距离比最佳值增加50cm以上或总计超过90秒均中止。
+  本机 `python -m unittest -q test_station_return test_gyro test_zmotord_uart` 41/41；树莓派 `.venv-gateway/bin/python -m unittest discover -q` 212项（208通过、4项可选训练测试跳过）。测试覆盖两种安装面、角度环绕、模拟移动返程、近距到站、半帧与噪声、控制/定位中断；`python -m py_compile robot_gateway/core.py robot_gateway/runtime.py robot_gateway/homing.py zmotord_uart.py test_station_return.py` 和 `git diff --check` 通过。终端 `npm.cmd test` 23/23、`npm.cmd run check` 通过。
+  服务已部署且 enabled/active，PAUSED/STOP、GPIO低。实车 WebSocket 约5秒收到100个新帧；最终版 Chrome 只读实连页面显示 `F0 06 01 00 17 00 62 00 CA AA`（0001、23cm、+98°、−54dBm），核对1366及390像素宽度下按钮在视窗内、只读时禁用。未代替现场操作员初始化或远程启动车轮；物理转向符号、实际停车距离、不同方位的返程效果待现场验证。
+
+- 2026-11-22：电脑同时被动监听两个串口约8秒。COM9 收到161个完整帧，对端全为0000；COM12 收到159个完整帧，对端全为0001。标签帧样例 `F0 06 01 00 09 00 DB FF D4 AA`，解码为9cm、−37°、−44dBm。此次只验证近距离收数，未测定位精度或车头方向，未修改程序或模块参数。
+
+- 2026-11-22：电脑串口通过 AT+VER 及 ROLE/UART/PID/ADDR/DADDR/PERIOD/PWR 查询核对 UWB 实物配对。基站三个槽原均为0000，保留一号槽指向唯一标签，二、三号槽按厂商单标签示例改为0002、0003。两次写入及 AT+RST 均返回 OK，复位后逐项回读通过。复位后同时监听2秒，两端均0字节；待用户调整标签配置脚后验证测距和角度。按用户本轮范围仅配置模块，未更改树莓派程序、未运行软件回归。
+
+- 2026-11-22：按用户要求增大无球时的搜索步角，转向默认从500ms延长至1000ms，每轮从18步减为9步。转向力度差值1000，每步停车观察0.8秒。内存串口验证每步只发一次转向，发现球可在脉冲中途强制STOP；收集后的重新识别仍等待新步长对应的停稳边界。
+  本机 `python -m unittest -q test_zmotord_uart test_candidate_confirm.CandidateConfirmationTests test_pickup_reacquire` 47/47，`git diff --check` 通过。Windows 当前 Python 缺 cv2，两个视觉候选测试未能在本机运行；树莓派 `.venv-gateway/bin/python -m unittest discover -q` 206项（202通过，4项可选训练测试跳过）。
+  已部署至 192.168.126.9，重启后核对生效参数 1000ms/9步，网关 PAUSED/STOP，相机在线、GPIO低、陀螺仪按当前车头方向重新归零。未远程发运动命令，实车每步角度及整圈覆盖仍待测。
+
+- 2026-11-22：树莓派航向由 MMC5983MA 替换为 MPU6050/6500 陀螺仪，去掉底盘校准旋转路径，网页 v23 显示相对车头方向、实测型号和静止归零按钮。原罗盘参数不参与新算法。驱动仅在 I²C0 的两个候选地址核对 ID。
+  本机 `python -m unittest -q test_gyro test_zmotord_uart` 35/35；树莓派 `.venv-gateway/bin/python -m unittest discover -q` 206 项（202 通过、4 项可选训练测试跳过）；终端 `npm.cmd test` 23/23、`npm.cmd run check` 通过。模拟覆盖两个身份值、备用地址、量程、安装倾斜、左右转、平移、零偏、校准中断与失联。
+  本机 `python -m py_compile robot_gateway/gyro.py robot_gateway/core.py robot_gateway/runtime.py zmotord_uart.py test_gyro.py`、`git diff --check` 通过，实取 localhost:4173 首页及 service-worker.js 确认静止归零按钮及缓存 v23。
+  实车 192.168.126.9 的 /dev/i2c-0 在地址 0x68 返回 WHO_AM_I=0x70，地址 0x69 无应答。新服务 enabled/active、PAUSED/STOP，实际自动归零；认证 WebSocket 5 秒内收到 51 条有效角度，相对首条最大偏移 0.054°；相机及视频同时在线。尚未现场测量实际 90° 转弯、长时漂移或使用 ID 0x68 的 MPU6050 真机。
+
+- 2026-11-21：针对车头同向平移后回位读数偏差，将 MMC5983MA 校准改为左右各约一圈，分别拟合并检查反向和一致性，失败或取消沿用旧参数。终端 v22 显示圈次、方向和本圈步数。
+  本机 `python -m unittest -q test_compass test_zmotord_uart` 35/35，覆盖反向成功、第二圈同向、磁场改变、覆盖不足和途中取消；`python -m py_compile robot_gateway/compass.py robot_gateway/runtime.py zmotord_uart.py test_compass.py` 通过。
+  树莓派 `.venv-gateway/bin/python -m unittest discover -q` 206项（202通过、4项可选训练测试跳过）。终端 `npm.cmd test` 23/23、`npm.cmd run check`、本机 `git diff --check` 通过，4173端口已提供 v22 和新版脚本。
+  已在 192.168.126.9 部署并重启，服务 enabled/active；只读 WebSocket 实测 PAUSED、STOP、相机和罗盘在线、有效校准已加载，本圈步数为0。重启前后旧校准文件 SHA-256 一致。未启动车轮；双向实际转角及同位置同姿态回位误差仍需现场测量。
+
+- 2026-11-21：用户报告旧校准仅转约120°；树莓派日志确认 DELTA=650/T200，遥测为80步、覆盖不足。
+  将校准专用脉冲调到 DELTA=900/T400，保持150ms停车稳定期和每步采样门槛；80步总时间保护调为64秒。
+  本机 `python -m unittest -q test_compass test_zmotord_uart` 34/34，树莓派
+  `.venv-gateway/bin/python -m unittest discover -q` 205项（201通过、4项缺可选训练依赖跳过），
+  两端 `python -m py_compile robot_gateway/compass.py zmotord_uart.py test_compass.py` 及本机
+  `git diff --check` 通过。服务已重启加载，BCM17低。测试使用内存串口，未远程发起实车旋转；
+  新单步角度与整圈效果待现场复测。本轮未修改网页，未重跑前端测试。
+
+- 2026-11-21：部署树莓派 MMC5983MA、车头磁航向图标、自校准/取消按钮及校准运动仲裁。
+  实机用系统 smbus2 0.4.3；安装持久 compass.conf，服务 enabled/active、PAUSED、BCM17低。
+  电脑 `python -m unittest -q test_compass` 4/4；树莓派 `.venv-gateway/bin/python -m unittest discover -q`
+  204 项（200通过、4项缺离线训练依赖跳过），包含模拟校准偏置、存储重载、短脉冲和中断条件。
+  电脑 `python -m py_compile robot_gateway/compass.py robot_gateway/core.py robot_gateway/runtime.py zmotord_uart.py`、
+  终端 `npm.cmd test` 23/23、`npm.cmd run check`、`git diff --check` 通过。Edge 真实认证网关约5秒收到50条有效航向遥测，
+  约122.2°～125.0°（未校准）；1366及390像素宽度下罗盘和按钮可显示，只读按钮禁用，视频宽1280。
+  未实际启动车轮或拾球，未验证真实旋转校准、物理圈数或绝对航向精度。
+
+- 2026-11-21：`STM32_Programmer_CLI -c port=SWD freq=1000 -w stm32f407_mmc5983ma/build/compass.hex -rst` 返回 0，报告写入 0x08000000 完成并软件复位。按用户要求跳过 Flash 回读校验；未采集串口输出。
+
+- 2026-11-21：新增独立 STM32F407ZGT6 罗盘示例、Windows 构建脚本及接线说明。未接入车控。
+  `powershell -NoProfile -ExecutionPolicy Bypass -File .\stm32f407_mmc5983ma\build.ps1` 使用 Arm GNU 15.2.1 和 CubeF4 V1.28.3 编译链接并生成 HEX。
+  `arm-none-eabi-objdump -s -j .isr_vector stm32f407_mmc5983ma/build/compass.elf` 和
+  `arm-none-eabi-nm -n stm32f407_mmc5983ma/build/compass.elf` 核对了 Flash 向量基址、初始栈、Reset 和 SysTick 入口。
+  未连接目标板和传感器，未验证实物烧录、串口与真实磁场读数；未运行与独立固件无关的车辆测试。
+
+- 2026-11-21：按用户确认，正式 NPZ 改为全幅 1280×720 识别及追球，网页以原尺寸发送带标记 JPEG。
+  全幅坐标用于显示；相对中线的水平误差及目标面积按原短边尺度换算给电机。中心近距离保护
+  和原有收集对准条件保留；旧 .eim 仍走中央方形路径。网关服务已加载变更，PAUSED、BCM17 低、自启 enabled。
+  Windows Edge 连接实车 120 秒解码 1436 帧 1280×720，单条视频连接，最大相邻帧间隔约 292ms，
+  识别区域遥测 (0,0,1,1)。本窗口没有观察到 CSI 中断，未重新验收长期硬件稳定性。
+  树莓派 `.venv-gateway/bin/python -m unittest discover -q` 200 项，196 通过、4 项因缺离线训练依赖跳过；
+  新测试以实际 NPZ 和合成球验证两端转向、中央收集、近区小偏差超限转向，以及边缘球不能覆盖正前方过近保护。
+  树莓派 `.venv-gateway/bin/python -m py_compile robot_gateway/core.py robot_gateway/runtime.py tennis_ball_rpi.py test_gateway_video.py`、
+  电脑 `python -m py_compile robot_gateway/runtime.py tennis_ball_rpi.py test_gateway_video.py`、终端 `npm.cmd test` 23/23、
+  `git diff --check` 通过。本次未现场驶向左右边缘真球、未启动收集机构，未运行可选 .eim 模型。
+
+- 2026-11-21 16:22：只读复测，IMX708 已重新绑定。Edge 经电脑到树莓派的真实认证网页观察
+  240 秒，解码 1835 帧 640×360，抽样的 184 幅缩略图内容哈希各异，控制 WebSocket 始终同一条。
+  16:18:41 CSI 超时，IMX708 与 DW9807 报 I/O -5；网关及网页自动恢复，最长已完成帧间隔
+  21.859 秒。16:22:10 再次超时，16:22:19 /health 为 degraded、cameraOnline=false、
+  videoReady=false、PAUSED，BCM17 低，throttled=0x0。此次无法判定具体故障部件。
+  未改运行代码或配置，未重启服务，未运行单元测试或驱动车辆。
+
+- 2026-11-21：独立排查 IMX708 空设备列表。树莓派 4B 已加载对应设备树，10-001a
+  没有绑定驱动；停网关后 `rpicam-hello --list-cameras` 未发现摄像头，`rpicam-still` 实拍失败。
+  两次对已声明的 IMX708 重新 probe 均读芯片 ID 报 -5；第二次通过镜头驱动 runtime PM 预先
+  启用摄像头供电，已恢复 auto；这仅验证软件电源状态，未实测模组端电压。本次启动 throttled=0x0。
+  三个 CSI 入口统一按枚举列表优先选 IMX708，避免空列表反复构造 Picamera2，统一两秒取帧超时；
+  本机网页缓存 v20，网关提供 cameraError，终端等设备就绪才请求视频。树莓派服务 enabled/PAUSED。
+  树莓派 `.venv-gateway/bin/python -m unittest discover -q` 198项，194通过、4项缺离线训练依赖跳过。
+  电脑 `npm.cmd test` 23/23、`npm.cmd run check`、`python -m py_compile camera_profile.py tennis_ball_rpi.py collect_tennis_training_frames.py robot_gateway/runtime.py robot_gateway/core.py test_gateway_video.py`
+  和 `git diff --check` 通过。Edge 连接生产网关实测显示中文离线原因，3.5秒观察期视频连接为0。
+  Edge 模拟设备两轮 offline→ready→offline，均解码 640×360 并在掉线后清空；本轮未获得
+  真实摄像头帧，无法完成真球识别、持续视频验收。未发送车辆运动或收集命令。
+
+- 2026-11-21：排查网页反复重连和定格。失帧时旧版本 /health 仍报在线；驱动报告 CSI 超时，
+  随后 IMX708 与镜头控制器 I/O 失败。本次修复采集无限等待、缓存旧图、视频连接空等及网页过期画面；
+  网关重新打开相机，故障时暂停、关闭收集，恢复新帧后仍保留暂停/急停。
+  树莓派 `.venv-gateway/bin/python -m unittest discover -q` 197 项，193 通过，4 项缺训练依赖跳过；
+  含模拟超时、缓存清空及第二个相机会话恢复。电脑 `npm.cmd test` 23/23、`npm.cmd run check`、
+  `python -m py_compile robot_gateway/runtime.py robot_gateway/core.py robot_gateway/app.py`、
+  `git diff --check` 通过。Edge 模拟视频源验证首帧解码、断帧清屏、重连后显示新 640×360 JPEG。
+  实机初次软件重开已正确报告 CSI 超时；随后整机重启，内核报 chip ID 读取失败，未枚举任何摄像头；
+  /health 报 degraded、cameraOnline=false、videoReady=false、PAUSED。电脑 Edge 实机视频未收到新帧，
+  无法验证真实画面恢复或持续稳定性。未发送运动指令。本条现场状态晚于当天早先的成功启动及三帧验收。
+
+- 2026-11-21：统一车载 IMX708 配置并更新 Windows 网页默认地址、16:9 布局及 PWA v18。
+  树莓派已执行 `systemctl enable --now tennis-robot-gateway` 并整机重启，boot ID 改变，
+  服务 enabled/active，进程环境确认 PAUSED、红外启用、超声关闭。日志确认 2304×1296
+  传感器模式及正式 NPZ 模型；电脑 192.168.126.72 访问 /health 成功，相机/视频就绪，
+  无运行错误。重启后在树莓派认证 /video 连续解码 3 张 640×360 JPEG，BCM17 输出低、BCM4 输入低。
+  树莓派 `.venv-gateway/bin/python -m unittest discover -q` 共197项，193通过、4项缺离线训练依赖跳过。
+  电脑 control_terminal 下 `npm.cmd test` 23/23、`npm.cmd run check`、项目根目录
+  `python -m py_compile camera_profile.py collect_tennis_training_frames.py tennis_ball_rpi.py robot_gateway/runtime.py`
+  及 `git diff --check` 通过。电脑 Python 缺 OpenCV，未在 Windows 运行完整 Python 套件。
+  已验证本地网页 HTTP 入口；未在浏览器实操驾驶或用真球复验识别、红外及入料，未测试外置 RTSP。
+
+- 2026-11-21：IMX708 在自动探测模式下未枚举，运行时手动加载后可拍照，因此将同一配置写入树莓派启动分区。
+  原文件备份于树莓派 `/boot/firmware/config.txt.pre-imx708-20261121-153512`。执行整机重启，核对 boot ID 改变，
+  `sudo vclog --msg` 显示固件加载 imx708，`rpicam-hello --list-cameras` 列出 4608×2592 的 IMX708。
+  `rpicam-still -n -t 1800 --width 1280 --height 720 -e jpg -o -` 采集成功，Pillow 完整解码 JPEG（158807 字节）。
+  重启前后车辆网关均为 disabled/inactive。未做物理断电冷启动，也未启动车辆网关或运行车辆功能测试。
 
 - 2026-11-19：按用户要求整理全部已跟踪/非忽略项目改动提交并上传Git，目标为现有origin/main，
   不强推、不新建或移动标签。包含终端、矩形视频/坐标、红外750ms及搜索重获、RTSP/YOLO与相关测试/文档。

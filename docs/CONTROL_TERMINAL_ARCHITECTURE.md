@@ -144,7 +144,7 @@ MANUAL 转 AUTO：
   "ballY": 0.61,
   "ballWidth": 0.12,
   "ballHeight": 0.12,
-  "videoInferenceRegion": { "x": 0.125, "y": 0, "width": 0.75, "height": 1 },
+  "videoInferenceRegion": { "x": 0, "y": 0, "width": 1, "height": 1 },
   "searchPhase": "TRACKING",
   "cameraFps": 39.2,
   "inferenceMs": 18,
@@ -154,13 +154,11 @@ MANUAL 转 AUTO：
 }
 ```
 
-`ballX/Y/Width/Height`仍按中央方形识别区域0～1归一化，不改变运动控制、面积判断或
-80%捡球入口。网关视频保留数字变焦后的完整矩形画面，默认960×720缩为640×480。
-新增可选`videoInferenceRegion`描述方形识别区域在视频中的归一化左上角和宽高；
-网页先映射识别区域，再计算居中`object-fit:cover`的缩放/裁切偏移（负偏移代表被裁边缘），
-以铺满视频框；仅网页显示裁切，不改变识别与控制几何。字段缺失/null代表旧方形视频，
-按整个视频映射。区域按实际帧尺寸计算，不硬编码4:3，兼容竖幅、方形和数字变焦取整。
-新增侧边视野不参与识别，视频保留当前帧原有黄/红/蓝中心点及诊断文字。
+网关发送数字变焦后的完整矩形画面。IMX708 默认采集和网页 JPEG 均为 1280×720。
+正式 NPZ 在完整画面检测和追踪，`ballX/Y/Width/Height` 是识别区域内的归一化坐标。
+`videoInferenceRegion` 描述识别区在视频中的归一化左上角及宽高，正式模型为 (0,0,1,1)；
+可选旧 .eim 模型仍报告中央方形区域。终端按该区域和居中 `object-fit:contain` 的留白
+映射目标框；区域缺失时按整个视频映射。底盘对准偏差、距离面积和收球入口独立于网页缩放。
 视频和遥测后续都应加入采集时间戳与帧编号，以正确同步
 识别框和画面。
 
@@ -196,3 +194,14 @@ FORWARD、REVERSE、STOP、切换 PAUSED 并释放租约；独立认证视频通
 2. 测量JPEG视频端到端延迟和CPU占用，再决定是否升级WebRTC/H.264。
 3. 增加命令过期、串口故障和进程退出强制停车的硬件边界测试。
 4. 访问令牌认证已部署；跨互联网使用时仍只通过 VPN，不直接暴露控制端口。
+
+### 基站数据与返程
+
+基站遥测字段 `uwbFrame` 包含最近一个有效帧的 hex、id、cm、angle、rssi；超过350ms未收到帧时为 null，uwbFrameCount 为本次网关累计帧数。仅对0001基站的新鲜稳定观测参与返程。
+持有租约的终端以 `home.command` 发送 action=initialize/start/cancel，initialize 启动静止归零并在成功时同步记录基站参考，基站元件面固定朝下。初始化和启动在 PAUSED、追踪、停车状态进行，启动后 mode=RETURNING。取消、到站、定位或控制中断返回 PAUSED，急停保持锁存。homeBearingDeg 为相对车头方向（右为正），homeStopCm 为到站半径。
+
+### 陀螺仪相对航向
+
+遥测包含 relativeHeadingDeg（相对零点顺时针角，缺少连续有效参考时为 null）、gyroOnline、gyroModel、gyroStatus、gyroError 和 gyroCalibrating（显式校准中）。服务启动时在停车暂停状态自动等待静止样本。
+终端发送 `gyro.calibrate`，payload 中的 leaseId 与当前租约一致，active=true 重新估计零偏并归零，false 取消。有效心跳须维持至结束。
+校准期间底盘走普通 PAUSED 停车路径。旧的 compass.calibrate 命令不再支持。重启会重新建立参考，采样断档超过 250ms 或读数溢出后已有参考失效。

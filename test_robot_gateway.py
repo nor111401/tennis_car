@@ -383,7 +383,7 @@ class RuntimeSettingsTests(unittest.TestCase):
             settings = RuntimeSettings.from_environment()
 
         self.assertEqual(settings.boot_mode, GatewayMode.AUTO)
-        self.assertEqual(settings.camera_width, 960)
+        self.assertEqual(settings.camera_width, 1280)
         self.assertEqual(settings.camera_height, 720)
         self.assertEqual(settings.camera_fps, 30.0)
 
