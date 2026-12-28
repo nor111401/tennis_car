@@ -1,13 +1,9 @@
+from dataclasses import replace
 from pathlib import Path
 import os
 import time
 
 import cv2
-
-try:
-    from picamera2 import Picamera2
-except ModuleNotFoundError:
-    Picamera2 = None
 
 try:
     from edge_impulse_linux.image import ImageImpulseRunner
@@ -26,13 +22,9 @@ from tennis_candidate_filter import (
     tennis_color_coverage,
 )
 from tennis_ball_verifier import TennisBallVerifier, expanded_crop
+from camera_profile import CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS, CAMERA_SHARPNESS, capture_frame, configure_camera, open_csi_camera
 from zmotord_uart import MotorController
 
-
-CAMERA_WIDTH = 1296
-CAMERA_HEIGHT = 972
-CAMERA_FPS = 40
-CAMERA_SHARPNESS = 2.0
 
 DIGITAL_ZOOM = max(
     1.0,
@@ -41,7 +33,7 @@ DIGITAL_ZOOM = max(
 
 FILTER_CONFIG = CandidateFilterConfig.from_environment()
 CONFIDENCE_THRESHOLD = FILTER_CONFIG.confidence_threshold
-DISPLAY_MAX_SIZE = 640
+DISPLAY_MAX_SIZE = 1280
 
 SHOW_WINDOW = bool(os.environ.get("DISPLAY"))
 FILTER_SNAPSHOT_PATH = os.environ.get("TENNIS_FILTER_SNAPSHOT")
@@ -102,7 +94,7 @@ class ColorOnlyRunner:
         }
 
     def get_features_from_image(self, image_rgb):
-        return center_crop_square(image_rgb), None
+        return image_rgb, None
 
     def classify(self, preview_rgb):
         start_time = time.perf_counter()
@@ -112,7 +104,7 @@ class ColorOnlyRunner:
         )
         boxes = find_color_candidate_boxes(
             preview_rgb,
-            self.config,
+            full_frame_filter_config(self.config, preview_rgb),
             self.coordinate_size,
             color_mask=color_mask,
             highlight_mask=highlight_mask,
@@ -141,6 +133,20 @@ class ColorOnlyRunner:
             },
             "timing": {"dsp": 0, "classification": elapsed_ms},
         }
+
+
+def full_frame_filter_config(config, image):
+    # Keep the minimum ball area in pixels when the square view gains side margins.
+    height, width = image.shape[:2]
+    return replace(config, object_area_min=config.object_area_min * min(width, height) ** 2 / (width * height))
+
+
+def prepare_inference(runner, frame_rgb):
+    # The local NPZ verifier classifies individual ball patches at any frame aspect.
+    # Legacy Edge Impulse binaries expect their original central square.
+    preview = frame_rgb if isinstance(runner, ColorOnlyRunner) else center_crop_square(frame_rgb)
+    features, _ = runner.get_features_from_image(preview)
+    return features, preview
 
 
 def build_runner_context(project_folder):
@@ -226,6 +232,9 @@ def resize_for_display(image):
 
     display_width = int(round(width * scale))
     display_height = int(round(height * scale))
+
+    if scale == 1.0:
+        return image, scale
 
     resized = cv2.resize(
         image,
@@ -462,7 +471,7 @@ def recover_candidate_near_target(
         detection,
         model_width,
         model_height,
-        FILTER_CONFIG,
+        full_frame_filter_config(FILTER_CONFIG, preview_rgb),
         color_mask=color_mask,
         highlight_mask=highlight_mask,
     )
@@ -678,6 +687,9 @@ def process_bounding_boxes(
         candidate_masks[1] if len(candidate_masks) >= 2 else None
     )
 
+    image_height, image_width = preview_rgb.shape[:2]
+    side = min(image_width, image_height)
+    config = full_frame_filter_config(FILTER_CONFIG, preview_rgb)
     evaluated = [
         (
             box,
@@ -686,7 +698,7 @@ def process_bounding_boxes(
                 box,
                 model_width,
                 model_height,
-                FILTER_CONFIG,
+                config,
                 color_mask=color_mask,
                 highlight_mask=highlight_mask,
             ),
@@ -703,14 +715,16 @@ def process_bounding_boxes(
     ])
     rejected = [item for item in evaluated if not item[1].accepted]
 
+    # An off-axis ball must not override the existing close-range stop in front of the car.
     frame_color_coverage = tennis_color_coverage(
-        preview_rgb,
-        FILTER_CONFIG,
-        color_mask=color_mask,
+        center_crop_square(preview_rgb), FILTER_CONFIG,
+        color_mask=center_crop_square(color_mask) if color_mask is not None else None,
     )
-    too_close = (
-        not accepted
-        and frame_color_coverage >= FILTER_CONFIG.close_color_coverage
+    too_close = frame_color_coverage >= FILTER_CONFIG.close_color_coverage and not any(
+        metrics.object_center is not None
+        and abs(metrics.object_center[0] - image_width / 2) <= side / 2
+        and abs(metrics.object_center[1] - image_height / 2) <= side / 2
+        for _, metrics in accepted
     )
     if not too_close:
         recovered = recover_missing_tracked_candidates(
@@ -833,20 +847,20 @@ def process_bounding_boxes(
         center_x = tracked_target.center_x * model_width
         center_y = tracked_target.center_y * model_height
 
-        detected_position = get_position(
-            center_x,
-            model_width
-        )
+        # Steering and distance retain the square camera calibration. Telemetry below
+        # uses the full image so the browser can draw at the true location.
+        steering_x = max(0.0, min(1.0, 0.5 + (tracked_target.center_x - 0.5) * image_width / side))
+        detected_position = get_position(steering_x, 1.0)
 
         confirmed = target_confirmation.update(
             center_x / model_width,
             center_y / model_height,
         )
         position = detected_position if confirmed else "LOST"
-        target_x = center_x / model_width if confirmed else None
+        target_x = steering_x if confirmed else None
         confidence = float(target["value"])
 
-        area_ratio = tracked_target.area_ratio
+        area_ratio = min(1.0, tracked_target.area_ratio * image_width * image_height / (side * side))
 
         if confirmed:
             observation.update({
@@ -1057,39 +1071,17 @@ def print_model_information(model_info):
 
 
 def main():
-    if Picamera2 is None:
-        raise RuntimeError(
-            "Picamera2 is required to run the Raspberry Pi camera loop"
-        )
     project_folder = Path(
         __file__
     ).resolve().parent
     runner_context = build_runner_context(project_folder)
 
-    camera = Picamera2()
+    camera = open_csi_camera()
     motor_controller = None
-    camera_started = False
-
-    camera_config = (
-        camera.create_video_configuration(
-            main={
-                "size": (
-                    CAMERA_WIDTH,
-                    CAMERA_HEIGHT
-                ),
-                "format": "RGB888"
-            },
-            controls={
-                "FrameRate": CAMERA_FPS,
-                "Sharpness": CAMERA_SHARPNESS
-            }
-        )
-    )
 
     try:
-        camera.configure(camera_config)
+        configure_camera(camera)
         camera.start()
-        camera_started = True
 
         time.sleep(2)
 
@@ -1145,7 +1137,7 @@ def main():
             )
 
             while True:
-                frame_bgr = camera.capture_array()
+                frame_bgr = capture_frame(camera)
 
                 frame_rgb = cv2.cvtColor(
                     frame_bgr,
@@ -1157,15 +1149,7 @@ def main():
                     DIGITAL_ZOOM
                 )
 
-                features, _ = (
-                    runner.get_features_from_image(
-                        inference_rgb
-                    )
-                )
-
-                preview_rgb = center_crop_square(
-                    inference_rgb
-                )
+                features, preview_rgb = prepare_inference(runner, inference_rgb)
 
                 result = runner.classify(
                     features
@@ -1316,8 +1300,7 @@ def main():
     finally:
         if motor_controller is not None:
             motor_controller.close()
-        if camera_started:
-            camera.stop()
+        camera.close()
         cv2.destroyAllWindows()
 
 

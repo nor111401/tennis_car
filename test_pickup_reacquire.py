@@ -107,8 +107,10 @@ class PickupReacquireTests(unittest.TestCase):
             (.1, 1, 1, 100.05, None), (.75, 0, 1, 100.05, None),
             (.1, 0, 1, 100.05, "lost"), (2.01, 0, 1, 100.05, "lost"),
             (.1, 0, 1, 100.05, "candidate"), (.6, 0, 1, 100.05, None),
+            (.5, 0, 1, 100.05, None),
         ])
         self.assertEqual(records[2]["pickupResult"], "COLLECTED")
+        self.assertEqual(records[-2]["motion"], "STOP")
         self.assertEqual(records[-1]["motion"], "FORWARD")
         self.assertEqual(records[-1]["taskMode"], "PICKUP")
         self.assertEqual(records[-1]["pickupResult"], "WAITING")

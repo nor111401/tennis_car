@@ -58,19 +58,18 @@ export class RobotVideoSession {
     const socket = new WebSocket(endpoint);
     socket.binaryType = "blob";
     this.socket = socket;
+    this.lastFrameAt = Date.now();
     this.onStatus("正在连接实时画面");
 
     socket.addEventListener("open", () => {
       if (this.socket !== socket || !this.active) {
         return;
       }
-      this.retryAttempt = 0;
       this.lastFrameAt = Date.now();
       socket.send(JSON.stringify({ token, terminalId }));
     });
     socket.addEventListener("message", (event) => {
-      if (event.data instanceof Blob && event.data.size > 0) {
-        this.lastFrameAt = Date.now();
+      if (this.socket === socket && event.data instanceof Blob && event.data.size > 0) {
         this.enqueueFrame(event.data);
       }
     });
@@ -102,6 +101,7 @@ export class RobotVideoSession {
       if (Date.now() - this.lastFrameAt <= 3000) {
         return;
       }
+      this.clearFrame();
       this.onStatus("视频帧超时，正在重连");
       socket.close(4000, "video frame timeout");
     }, 1000);
@@ -111,7 +111,7 @@ export class RobotVideoSession {
     clearInterval(this.watchdogTimer);
     clearTimeout(this.retryTimer);
     this.retryTimer = null;
-    this.connected = false;
+    this.clearFrame();
     this.onStatus(status);
     const delay = Math.min(5000, 500 * (2 ** this.retryAttempt));
     this.retryAttempt += 1;
@@ -142,6 +142,8 @@ export class RobotVideoSession {
         URL.revokeObjectURL(this.currentUrl);
       }
       this.currentUrl = nextUrl;
+      this.lastFrameAt = Date.now();
+      this.retryAttempt = 0;
       this.decoding = false;
       if (!this.connected) {
         this.connected = true;
@@ -177,6 +179,10 @@ export class RobotVideoSession {
       this.socket.close(1000, "video session closed");
       this.socket = null;
     }
+    this.clearFrame();
+  }
+
+  clearFrame() {
     this.pendingBlob = null;
     this.decoding = false;
     this.connected = false;

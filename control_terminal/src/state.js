@@ -63,6 +63,12 @@ export function reduceState(state, event) {
               hasControl: false,
               leaseId: null,
               controllerName: "无人接管",
+              gyroOnline: false,
+              gyroCalibrating: false,
+              relativeHeadingDeg: null,
+              uwbFrame: null,
+              homeInitialized: false,
+              homeFixReady: false,
             }
           : {}),
       };

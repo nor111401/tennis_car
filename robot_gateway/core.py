@@ -13,10 +13,13 @@ from threading import RLock
 import time
 from typing import Any, Callable
 
+from .gyro import MAX_GAP, RelativeHeading
+from .homing import Station
 from .protocol import ClientEnvelope
 
 
 class GatewayMode(str, Enum):
+    RETURNING = "RETURNING"
     AUTO = "AUTO"
     MANUAL = "MANUAL"
     PAUSED = "PAUSED"
@@ -74,6 +77,7 @@ class GatewayState:
     motor_online: bool = False
     uart_online: bool = False
     motor_output_enabled: bool = False
+    camera_error: str | None = None
     runtime_error: str | None = None
     manual_speed: float = 0.0
     mode_gpio_enabled: bool = False
@@ -101,7 +105,7 @@ class GatewayState:
             "ballY": self.ball_y,
             "ballWidth": self.ball_width,
             "ballHeight": self.ball_height,
-            # ball* remains square-relative; this region is display metadata only.
+            # ball* is relative to the inference region within the transmitted image.
             "videoInferenceRegion": (
                 dict(self.video_inference_region) if self.video_inference_region else None
             ),
@@ -110,11 +114,12 @@ class GatewayState:
             "inferenceMs": self.inference_ms,
             "latencyMs": self.latency_ms,
             "cameraOnline": self.camera_online,
-            "videoReady": self.video_available,
+            "videoReady": self.video_available and self.camera_online,
             "motorOnline": self.motor_online,
             "uartOnline": self.uart_online,
             "motorOutputEnabled": self.motor_output_enabled,
-            "runtimeError": self.runtime_error,
+            "runtimeError": self.runtime_error or self.camera_error,
+            "cameraError": self.camera_error,
             "connectedClients": connected_clients,
             "gatewayDryRun": not self.motor_output_enabled,
             "modeGpioEnabled": self.mode_gpio_enabled,
@@ -149,6 +154,12 @@ class RobotGatewayCore:
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self.clock = clock
+        self.gyro = RelativeHeading()
+        self.station = Station()
+        self.home_wait_until = 0.
+        self.initializing_home = False
+        self.departure = None
+        self.departure_end = 0.
         self.state = GatewayState()
         self.sessions: dict[str, ClientSession] = {}
         self.lease: ControlLease | None = None
@@ -170,7 +181,7 @@ class RobotGatewayCore:
                 "robotName": "Tennis Rover",
                 "protocolVersion": 1,
                 "gatewayDryRun": not self.state.motor_output_enabled,
-                "videoReady": self.state.video_available,
+                "videoReady": self.state.video_available and self.state.camera_online,
                 "motorOutputEnabled": self.state.motor_output_enabled,
                 "supportedModes": ["AUTO", "MANUAL", "PAUSED"],
                 "supportedTaskModes": ["TRACKING", "PICKUP"],
@@ -200,6 +211,8 @@ class RobotGatewayCore:
             session.last_sequence = envelope.sequence
 
             handlers = {
+                "gyro.calibrate": self._handle_gyro_calibrate,
+                "home.command": self._handle_home,
                 "control.request": self._handle_control_request,
                 "control.release": self._handle_control_release,
                 "control.heartbeat": self._handle_heartbeat,
@@ -231,12 +244,16 @@ class RobotGatewayCore:
 
     def telemetry(self) -> dict[str, Any]:
         with self._lock:
-            return self.state.telemetry(len(self.sessions))
+            now = self.clock()
+            gyro = self.gyro.telemetry(now)
+            return (self.state.telemetry(len(self.sessions)) | gyro
+                    | self.station.telemetry(now, gyro["relativeHeadingDeg"]))
 
     def control_snapshot(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "mode": self.state.mode,
+                "departing": self.departure in ("pending", "reversing"),
                 "motion": self.state.motion,
                 "manual_speed": self.state.manual_speed,
                 "emergency_stop": self.state.emergency_stop,
@@ -295,6 +312,8 @@ class RobotGatewayCore:
             self.state.camera_fps = camera_fps
             self.state.inference_ms = inference_ms
             self.state.camera_online = camera_online
+            if camera_online:
+                self.state.camera_error = None
 
     def update_runtime_motion(
         self,
@@ -347,13 +366,17 @@ class RobotGatewayCore:
 
     def finish_pickup_feedback(self, result: str) -> str:
         with self._lock:
+            if self.state.mode is GatewayMode.RETURNING:
+                return "CANCELLED"
             if (self.state.emergency_stop or self.state.runtime_error is not None
                     or self.state.task_mode is not TaskMode.PICKUP):
                 result = "CANCELLED"  # A concurrent safety/mode change wins too.
             self.state.pickup_result = result
             self.state.task_mode = TaskMode.TRACKING
             self._force_stop()
-            if result in {"TIMEOUT", "SENSOR_ERROR", "SENSOR_BLOCKED"} and self.state.mode in {GatewayMode.AUTO, GatewayMode.MANUAL}:
+            if ((result in {"SENSOR_ERROR", "SENSOR_BLOCKED"}
+                 and self.state.mode in {GatewayMode.AUTO, GatewayMode.MANUAL})
+                    or (result == "TIMEOUT" and self.state.mode is GatewayMode.MANUAL)):
                 self.state.mode = GatewayMode.PAUSED
             return result
 
@@ -366,11 +389,160 @@ class RobotGatewayCore:
         with self._lock:
             self._force_stop()
             self.state.task_mode = TaskMode.TRACKING
-            self.state.runtime_error = message[:300]
             if camera_failed:
+                self.state.camera_error = message[:300]
                 self.state.camera_online = False
                 self.state.camera_fps = 0.0
+                self.state.ball_detected = False
+                self.state.confidence = 0.0
+                self.state.ball_x = self.state.ball_y = None
+                self.state.ball_width = self.state.ball_height = None
+                if self.state.mode in {GatewayMode.AUTO, GatewayMode.MANUAL}:
+                    self.state.mode = GatewayMode.PAUSED
+            else:
+                self.state.runtime_error = message[:300]
             self.state.search_phase = "RUNTIME_ERROR"
+
+    def _parked_for_gyro(self):
+        s = self.state
+        return (s.mode is GatewayMode.PAUSED and s.motion is GatewayMotion.STOP
+                and not s.emergency_stop and s.task_mode is TaskMode.TRACKING
+                and not (s.mode_gpio_enabled and s.mode_gpio_level != 0))
+
+    def update_gyro(self, sample, model=None, error=None, *, captured_at=None):
+        with self._lock:
+            self.tick()
+            now = self.clock()
+            calibrated = self.gyro.observe(sample, now if captured_at is None else captured_at,
+                                           self._parked_for_gyro(), model, error)
+            if self.initializing_home and not self.gyro.running:
+                fix = self.station.fix(now)
+                if calibrated and fix and self._home_ready() and self._parked_for_gyro() and self.lease:
+                    self.station.initialize(fix, self.gyro.heading)
+                    self.departure = "armed"
+                else:
+                    self.station.status = ("基站数据或车辆状态未就绪，请重新初始化"
+                                           if calibrated else self.gyro.status)
+                self.initializing_home = False
+            if self.gyro.heading is None and self.station.reference is not None:
+                self._clear_home_reference(self.gyro.status)
+
+    def _clear_home_reference(self, reason="航向参考已改变，请重新初始化"):
+        if self.departure == "armed":
+            self.departure = None
+        self._end_home(reason)
+        self.station.reference = None
+        self.station.status = reason
+
+    def update_uwb(self, data):
+        with self._lock:
+            self.station.receive(data, self.clock())
+
+    def _home_ready(self):
+        s = self.state
+        return (s.camera_online and not s.camera_error and not s.runtime_error and s.motor_online
+                and s.uart_online and s.motor_output_enabled and not s.emergency_stop
+                and s.task_mode is TaskMode.TRACKING and not self.gyro.running
+                and (not s.mode_gpio_enabled or (s.mode_gpio_online and s.mode_gpio_level == 0)))
+
+    def _end_home(self, reason):
+        if self.state.mode is GatewayMode.RETURNING:
+            self.station.stop(reason)
+            self.state.mode = GatewayMode.PAUSED
+            self.state.motion = GatewayMotion.STOP
+
+    def _handle_home(self, session, payload):
+        rejected = self._validate_lease(session, payload)
+        if rejected:
+            return rejected
+        action = payload.get("action")
+        if action == "cancel":
+            self._end_home("返程已取消")
+            return CoreResult(state_changed=True)
+        if action == "start":
+            if self.state.emergency_stop:
+                return self._rejected("急停已锁定")
+            if self.state.mode is GatewayMode.RETURNING:
+                return CoreResult(state_changed=True)
+            self._force_stop()
+            self.cancel_pickup_feedback()
+            self.state.task_mode = TaskMode.TRACKING
+            if self.station.reference is None:
+                self.state.mode = GatewayMode.PAUSED
+                self.station.status = (self.gyro.status if self.gyro.heading is None and not self.gyro.auto_zero
+                                       else "已停车，请先完成基站初始化")
+                return self._rejected(self.station.status)
+            self.home_wait_until = self.clock() + 3.
+            self.station.status = "正在切换返程，等待收集装置关闭及有效定位"
+            self.state.mode = GatewayMode.RETURNING
+            return CoreResult(state_changed=True)
+        if not self._parked_for_gyro() or not self._home_ready():
+            return self._rejected("请先暂停、停车并切换至追踪模式")
+        now = self.clock()
+        heading = self.gyro.telemetry(now)["relativeHeadingDeg"]
+        fix = self.station.fix(now)
+        if action == "initialize":
+            if fix is None or now - self.gyro.last_sample > MAX_GAP:
+                return self._rejected("需要有效的基站数据及在线陀螺仪")
+            self.station.reference = None
+            self.departure = None
+            self.station.status = "正在初始化，请保持静止"
+            self.initializing_home = True
+            self.gyro.start(now)
+            return CoreResult(state_changed=True)
+        if heading is None or fix is None:
+            return self._rejected("需要稳定的基站数据和有效陀螺仪航向")
+        if action == "init":
+            self.station.initialize(fix, heading)
+            self.departure = "armed"
+        else:
+            return self._rejected("请先完成基站初始化")
+        return CoreResult(state_changed=True)
+
+    def home_motion(self, blocked):
+        with self._lock:
+            self.tick()
+            if self.state.mode is not GatewayMode.RETURNING:
+                return "STOP"
+            now = self.clock()
+            heading = self.gyro.telemetry(now)["relativeHeadingDeg"]
+            if not self.station.active:
+                fix = self.station.fix(now)
+                if not blocked and self.lease and self._home_ready() and heading is not None and fix:
+                    self.station.start(now, fix[0])
+                elif now < self.home_wait_until and not blocked and self.lease:
+                    return "STOP"
+                else:
+                    self._end_home("返程未启动，检查定位、驱动及收集装置状态")
+                    return "STOP"
+            if blocked or not self._home_ready() or self.lease is None:
+                self._end_home("返程条件中断，已停车")
+                return "STOP"
+            motion = self.station.step(now, heading)
+            if not self.station.active:
+                self._end_home(self.station.status)
+            return motion
+
+    def _handle_gyro_calibrate(self, session, payload):
+        rejected = self._validate_lease(session, payload)
+        if rejected is not None:
+            return rejected
+        if payload.get("active") is False:
+            self._cancel_initialization("用户已取消")
+            return CoreResult(state_changed=True)
+        if payload.get("active") is not True:
+            return self._rejected("INVALID_CALIBRATION_REQUEST")
+        if self.gyro.running:
+            return self._rejected("CALIBRATION_ACTIVE")
+        if not self._parked_for_gyro():
+            return self._rejected("CALIBRATION_REQUIRES_PAUSED_READY_VEHICLE")
+        now = self.clock()
+        if now - self.gyro.last_sample > MAX_GAP:
+            return self._rejected("GYRO_OFFLINE")
+        if self.station.reference is not None:
+            self._clear_home_reference()
+        self.gyro.start(now)
+        return CoreResult(state_changed=True)
 
     def _handle_control_request(
         self,
@@ -416,7 +588,7 @@ class RobotGatewayCore:
         rejected = self._validate_lease(session, payload)
         if rejected is not None:
             return rejected
-        if self.state.mode is GatewayMode.MANUAL:
+        if self.state.mode is GatewayMode.MANUAL or self.departure in ("pending", "reversing"):
             self.state.mode = GatewayMode.PAUSED
         self._force_stop()
         self.state.task_mode = TaskMode.TRACKING
@@ -446,13 +618,41 @@ class RobotGatewayCore:
             return self._rejected("EMERGENCY_STOP_LATCHED")
 
         raw_mode = payload.get("mode")
+        if self.state.mode is GatewayMode.RETURNING and raw_mode != "PAUSED":
+            return self._rejected("请先取消返程")
+        if self.gyro.running and raw_mode != "PAUSED":
+            return self._rejected("CALIBRATION_ACTIVE")
+        if self.state.camera_error and raw_mode in {"AUTO", "MANUAL"}:
+            return self._rejected("CAMERA_OFFLINE")
         if raw_mode not in {"AUTO", "MANUAL", "PAUSED"}:
             return self._rejected("UNSUPPORTED_MODE")
+        depart = self.departure == "armed" and raw_mode == "AUTO" and self._parked_for_gyro()
         self._force_stop()
         self.state.mode = GatewayMode(raw_mode)
+        if depart:
+            self.departure = "pending"
         self.state.task_mode = TaskMode.TRACKING
         self.lease.last_heartbeat = self.clock()
         return CoreResult((("mode.changed", {"mode": raw_mode}),), True)
+
+    def departure_step(self, blocked):
+        with self._lock:
+            self.tick()
+            if self.state.mode is not GatewayMode.AUTO or self.departure not in ("pending", "reversing"):
+                return "STOP"
+            if blocked or self.state.emergency_stop or self.lease is None:
+                self._force_stop()
+                self.state.mode = GatewayMode.PAUSED
+                return "STOP"
+            now = self.clock()
+            if self.departure == "pending":
+                self.departure = "reversing"
+                self.departure_end = now + 1.
+                return "START"
+            if now < self.departure_end:
+                return "HOLD"
+            self.departure = None
+            return "SEARCH"
 
     def _handle_control_command(
         self,
@@ -499,17 +699,24 @@ class RobotGatewayCore:
             return self._rejected("EMERGENCY_STOP_LATCHED")
         if not self.state.mode_gpio_enabled:
             return self._rejected("MODE_GPIO_DISABLED")
+        if self.state.mode is GatewayMode.RETURNING:
+            return self._rejected("请先取消返程")
         if self.state.mode is GatewayMode.AUTO:
             return self._rejected("AUTO_TASK_MODE_MANAGED")
 
+        if self.gyro.running:
+            return self._rejected("CALIBRATION_ACTIVE")
         raw_mode = payload.get("taskMode")
         if raw_mode not in {TaskMode.TRACKING.value, TaskMode.PICKUP.value}:
             return self._rejected("UNSUPPORTED_TASK_MODE")
         task_mode = TaskMode(raw_mode)
+        if task_mode is TaskMode.PICKUP and self.state.camera_error:
+            return self._rejected("CAMERA_OFFLINE")
         if task_mode is TaskMode.PICKUP and self.state.pickup_sensor_enabled:
             if not self.state.pickup_sensor_online or self.state.pickup_sensor_level != 0:
                 return self._rejected("PICKUP_SENSOR_NOT_READY")
         self.state.task_mode = task_mode
+        self.departure = None
         self.lease.last_heartbeat = self.clock()
         return CoreResult((
             ("task_mode.changed", {"taskMode": task_mode.value}),
@@ -567,11 +774,28 @@ class RobotGatewayCore:
             return self._rejected("INVALID_CONTROL_LEASE")
         return None
 
+    def _cancel_initialization(self, reason):
+        self.gyro.cancel(reason)
+        if self.initializing_home:
+            self.initializing_home = False
+            self.station.status = reason
+
     def _release_lease(self) -> None:
+        if self.departure in ("pending", "reversing"):
+            self.state.mode = GatewayMode.PAUSED
+            self.state.motion = GatewayMotion.STOP
+        self.departure = None
+        self._end_home("接管已结束，返程停止")
+        self._cancel_initialization("接管已结束")
         self.lease = None
         self.state.controller_name = "无人接管"
 
     def _force_stop(self) -> None:
+        self.departure = None
+        self._end_home("返程已停止")
+        if self.station.active:
+            self.station.stop("返程已停止")
+        self._cancel_initialization("初始化已停止")
         self.state.motion = GatewayMotion.STOP
         self.state.manual_speed = 0.0
 

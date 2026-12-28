@@ -243,10 +243,11 @@ def create_app(
                 frame = await asyncio.to_thread(
                     gateway_runtime.wait_for_frame,
                     sequence,
-                    1.0,
+                    3.0,
                 )
                 if frame is None:
-                    continue
+                    await websocket.close(code=1013, reason="waiting for fresh video")
+                    return
                 sequence, jpeg, _ = frame
                 await websocket.send_bytes(jpeg)
         except (asyncio.TimeoutError, json.JSONDecodeError, ValueError):

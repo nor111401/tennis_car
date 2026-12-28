@@ -1,4 +1,4 @@
-const CACHE_NAME = "tennis-rover-terminal-v18";
+const CACHE_NAME = "tennis-rover-terminal-v30";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -6,6 +6,7 @@ const APP_SHELL = [
   "./console-light.css",
   "./manifest.webmanifest",
   "./icons/app-icon.svg",
+  "./icons/placement.png",
   "./src/app.js",
   "./src/protocol.js",
   "./src/state.js",

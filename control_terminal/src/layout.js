@@ -1,12 +1,12 @@
 // Presentation only: preserve the previous video column width, fit the frame height.
 export function getCameraAspect(width, height) {
   return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0
-    ? width / height : 4 / 3;
+    ? width / height : 16 / 9;
 }
 
 export function observeFullFrameLayout(image, onLayout) {
   const workspace = document.querySelector(".workspace");
-  let previousAspect = 4 / 3;
+  let previousAspect = 16 / 9;
   image.addEventListener("load", () => {
     const aspect = getCameraAspect(image.naturalWidth, image.naturalHeight);
     // Avoid layout changes on every JPEG frame with unchanged dimensions.

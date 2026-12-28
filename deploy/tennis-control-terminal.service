@@ -1,0 +1,15 @@
+[Unit]
+Description=Tennis rover control page
+After=network.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/tennis/control_terminal
+ExecStart=/usr/bin/python3 -m http.server 4173 --bind 0.0.0.0
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

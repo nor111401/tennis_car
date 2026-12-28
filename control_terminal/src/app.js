@@ -19,8 +19,8 @@ import { ExternalCamera } from "./external-camera.js";
 
 const TOKEN_STORAGE_KEY = "tennis-gateway-token";
 const ENDPOINT_STORAGE_KEY = "tennis-endpoint";
-const CURRENT_GATEWAY_ENDPOINT = "ws://10.183.95.9:8765/ws";
-const PREVIOUS_GATEWAY_ENDPOINT = "ws://192.168.0.108:8765/ws";
+const CURRENT_GATEWAY_ENDPOINT = "ws://192.168.126.9:8765/ws";
+const PREVIOUS_GATEWAY_ENDPOINTS = ["ws://192.168.0.108:8765/ws", "ws://10.183.95.9:8765/ws"];
 const elements = Object.fromEntries(
   [...document.querySelectorAll("[id]")].map((element) => [element.id, element]),
 );
@@ -34,6 +34,9 @@ let activeMotion = Motion.STOP;
 let driveTimer = null;
 const externalCamera = new ExternalCamera(elements);
 const usesExternalCamera = () => elements["camera-source"].value === "external";
+let videoRequested = false;
+let robotVideoReady;
+let robotCameraError;
 
 const videoSession = new RobotVideoSession(
   elements["robot-video"],
@@ -41,6 +44,8 @@ const videoSession = new RobotVideoSession(
   (status) => {
     if (usesExternalCamera()) return;
     elements["video-status"].textContent = status;
+    elements["video-placeholder"].hidden = videoSession.connected;
+    renderTargetBox();
     logEvent(status);
   },
   () => {
@@ -66,7 +71,32 @@ function dispatch(event) {
   render();
 }
 
+function updateVideoAvailability(ready, error) {
+  robotVideoReady = ready;
+  robotCameraError = error;
+  if (usesExternalCamera()) return;
+  if (ready === false) {
+    if (videoRequested) videoSession.close();
+    videoRequested = false;
+    elements["video-placeholder"].hidden = false;
+    elements["target-box"].hidden = true;
+    elements["video-status"].textContent = error
+      ? error.replace(/^camera runtime: [^:]+: /, "") : "等待树莓派摄像头出帧";
+  } else if (!videoRequested) {
+    videoRequested = true;
+    videoSession.request();
+  }
+}
+
 function updateConnection(status, detail) {
+  if (status === ConnectionStatus.OFFLINE) {
+    videoSession.close();
+    videoRequested = false;
+    if (!usesExternalCamera()) {
+      elements["video-placeholder"].hidden = false;
+      elements["video-status"].textContent = "控制通道已断开";
+    }
+  }
   dispatch({ type: "connection", status, detail });
   logEvent(detail);
 }
@@ -88,6 +118,7 @@ function connectRealRobot() {
 }
 
 function disconnect() {
+  videoRequested = false;
   stopDrive(true);
   if (transport && state.hasControl) {
     transport.send("control.release", { leaseId: state.leaseId });
@@ -117,9 +148,12 @@ function handleMessage(message) {
         localStorage.setItem(TOKEN_STORAGE_KEY, elements.token.value);
       }
       logEvent(`已连接 ${payload.robotName || "树莓派小车"}`);
-      if (!usesExternalCamera()) videoSession.request();
+      updateVideoAvailability(payload.videoReady);
       break;
     case "state.telemetry":
+      if (typeof payload.videoReady === "boolean") {
+        updateVideoAvailability(payload.videoReady, payload.cameraError);
+      }
       dispatch({ type: "telemetry", payload, receivedAt: Date.now() });
       break;
     case "control.granted":
@@ -153,7 +187,7 @@ function handleMessage(message) {
       logEvent(payload.active ? "紧急停车已锁定" : "紧急停车已解除，当前保持暂停");
       break;
     case "video.ready":
-      if (usesExternalCamera()) break;
+      if (usesExternalCamera() || !videoRequested) break;
       videoSession.connect(payload, {
         controlUrl: elements.endpoint.value.trim(),
         token: elements.token.value,
@@ -319,7 +353,59 @@ function setPressedButton(motion) {
   }
 }
 
+function renderGyro() {
+  const connected = state.connection === ConnectionStatus.ONLINE;
+  const online = connected && state.gyroOnline;
+  const valid = online && Number.isFinite(state.relativeHeadingDeg);
+  const heading = valid ? Math.round(state.relativeHeadingDeg) % 360 : 0;
+  elements["heading-value"].textContent = valid ? `${heading}°` : "—";
+  elements["heading-arrow"].hidden = !valid;
+  elements["heading-arrow"].style.transform = `rotate(${heading}deg)`;
+  const detail = [state.gyroModel, state.gyroStatus].filter(Boolean).join(" · ");
+  elements["compass-status"].textContent = !connected ? "等待连接" : !online ? "陀螺仪离线" : detail;
+  elements["compass-status"].title = connected ? state.gyroError || "" : "";
+}
+
+function renderStation() {
+  const connected = state.connection === ConnectionStatus.ONLINE;
+  const frame = connected && state.uwbFrame;
+  const returning = connected && state.mode === "RETURNING";
+  elements["station-reading"].textContent = frame
+    ? `${frame.id} · ${frame.cm} cm · 原始角 ${frame.angle}° · ${frame.rssi} dBm`
+    : connected ? "等待标签数据" : "等待连接";
+  elements["station-frame"].textContent = frame ? frame.hex : "—";
+  elements["home-status"].textContent = connected ? state.homeStatus || "等待初始化" : "等待连接";
+  const bearing = Number.isFinite(state.homeBearingDeg) ? ` · 相对车头 ${Math.round(state.homeBearingDeg)}°（右为正）` : "";
+  elements["home-guidance"].textContent = connected && state.homeInitialized
+    ? `停车范围 ≤ ${state.homeStopCm} cm · 当前距离 ${state.homeDistanceCm ?? "—"} cm${bearing}`
+    : "车头正对基站，接管并暂停，初始化期间静置约 2 秒。";
+  const blocked = [
+    [!connected, "等待连接"],
+    [!state.hasControl, "请先取得控制权"],
+    [state.emergencyStop, "急停已锁定"],
+    [state.mode !== "PAUSED" || state.motion !== Motion.STOP, "请切换到暂停并停车"],
+    [state.taskMode !== "TRACKING", "请先关闭收集装置"],
+    [!state.gyroOnline, state.gyroError || "等待陀螺仪在线"],
+    [!state.homeFixReady, "等待有效 UWB 帧"],
+    [!state.cameraOnline, "等待摄像头在线"],
+    [!state.motorOnline || !state.uartOnline, "等待底盘串口就绪"],
+    [state.modeGpioEnabled && (!state.modeGpioOnline || state.modeGpioLevel !== 0), "等待收集装置关闭"],
+  ].find(([active]) => active);
+  const ready = !blocked && !state.gyroCalibrating;
+  if (connected && blocked && !state.gyroCalibrating) {
+    elements["home-guidance"].textContent = `初始化条件：${blocked[1]}`;
+  }
+  const initializing = connected && state.gyroCalibrating;
+  elements["home-init"].textContent = initializing ? "取消初始化" : "一键初始化";
+  elements["home-init"].disabled = initializing ? !state.hasControl : !ready;
+  if ((!ready || initializing) && elements["placement-dialog"].open) elements["placement-dialog"].close("cancel");
+  elements["home-start"].textContent = returning ? "取消返程" : "返回基站";
+  elements["home-start"].disabled = !connected || !state.hasControl || state.emergencyStop;
+}
+
 function render() {
+  renderGyro();
+  renderStation();
   const statusClass = state.connection.toLowerCase();
   elements["connection-pill"].className = `status-pill ${statusClass}`;
   elements["connection-text"].textContent = connectionLabel(state.connection);
@@ -367,7 +453,7 @@ function render() {
   elements["speed-value"].textContent = `${elements["speed-slider"].value}%`;
   elements["motion-state"].textContent = state.motion;
   elements["vehicle-motion"].textContent = state.motion;
-  elements["mode-badge"].textContent = state.mode;
+  elements["mode-badge"].textContent = state.gyroCalibrating ? "静止校准" : state.mode;
 
   elements["estop-button"].classList.toggle("latched", state.emergencyStop);
   elements["estop-button"].disabled = state.emergencyStop && !state.hasControl;
@@ -381,22 +467,24 @@ function render() {
   const confidencePercent = `${Math.round((state.confidence || 0) * 100)}%`;
   const ballLabel = state.ballDetected ? "已锁定" : "未发现";
   if (!usesExternalCamera()) {
-  elements["ball-state"].textContent = ballLabel;
-  elements["confidence-state"].textContent = confidencePercent;
-  elements["inference-state"].textContent = `${Math.round(state.inferenceMs || 0)} ms`;
-  elements["search-state"].textContent = state.searchPhase || "IDLE";
-  elements["fps-badge"].textContent = `${Number(state.cameraFps || 0).toFixed(1)} FPS`;
-  elements["latency-badge"].textContent = state.latencyMs == null ? "-- ms" : `${Math.round(state.latencyMs)} ms`;
-  } else externalCamera.stats();
+    elements["ball-state"].textContent = ballLabel;
+    elements["confidence-state"].textContent = confidencePercent;
+    elements["inference-state"].textContent = `${Math.round(state.inferenceMs || 0)} ms`;
+    elements["search-state"].textContent = state.searchPhase || "IDLE";
+    elements["fps-badge"].textContent = `${Number(state.cameraFps || 0).toFixed(1)} FPS`;
+    elements["latency-badge"].textContent = state.latencyMs == null ? "-- ms" : `${Math.round(state.latencyMs)} ms`;
+  } else {
+    externalCamera.stats();
+  }
 
   elements["motor-state"].textContent = state.motorOnline ? "在线" : "离线";
   elements["motor-state"].className = state.motorOnline ? "good" : "bad";
   elements["uart-state"].textContent = state.uartOnline ? "正常" : "离线";
   elements["uart-state"].className = state.uartOnline ? "good" : "bad";
   if (!usesExternalCamera()) {
-  elements["vision-target"].textContent = ballLabel;
-  elements["vision-fps"].textContent = `${Number(state.cameraFps || 0).toFixed(1)} FPS`;
-  elements["vision-confidence"].textContent = confidencePercent;
+    elements["vision-target"].textContent = ballLabel;
+    elements["vision-fps"].textContent = `${Number(state.cameraFps || 0).toFixed(1)} FPS`;
+    elements["vision-confidence"].textContent = confidencePercent;
   }
 
   renderTargetBox();
@@ -406,7 +494,7 @@ function renderTargetBox() {
   const box = elements["target-box"];
   const stage = elements["video-stage"];
   const image = elements["robot-video"];
-  if (usesExternalCamera() || !state.ballDetected || state.ballX == null || state.ballY == null) {
+  if (usesExternalCamera() || !videoSession.connected || !state.ballDetected || state.ballX == null || state.ballY == null) {
     box.hidden = true;
     return;
   }
@@ -474,6 +562,23 @@ function clearSavedToken() {
 
 elements["connect-button"].addEventListener("click", connectRealRobot);
 elements["lease-button"].addEventListener("click", requestControl);
+
+elements["home-init"].addEventListener("click", () => {
+  if (state.gyroCalibrating) {
+    transport?.send("gyro.calibrate", { leaseId: state.leaseId, active: false });
+  } else {
+    elements["placement-dialog"].returnValue = "cancel";
+    elements["placement-dialog"].showModal();
+  }
+});
+elements["placement-dialog"].addEventListener("close", () => {
+  if (elements["placement-dialog"].returnValue === "confirm" && !elements["home-init"].disabled && !state.gyroCalibrating) {
+    transport?.send("home.command", { leaseId: state.leaseId, action: "initialize" });
+  }
+});
+elements["home-start"].addEventListener("click", () => {
+  transport?.send("home.command", { leaseId: state.leaseId, action: state.mode === "RETURNING" ? "cancel" : "start" });
+});
 elements["task-mode-button"].addEventListener("click", toggleTaskMode);
 elements["estop-button"].addEventListener("click", toggleEmergencyStop);
 elements["estop-reset-dialog"].addEventListener("close", handleEmergencyResetDialog);
@@ -508,6 +613,7 @@ const keyMotion = new Map([
 ]);
 
 window.addEventListener("keydown", (event) => {
+  if (elements["placement-dialog"].open) return;
   if (event.target instanceof HTMLInputElement) {
     return;
   }
@@ -557,7 +663,7 @@ window.addEventListener("beforeunload", () => {
 window.addEventListener("resize", renderTargetBox);
 
 const savedEndpoint = localStorage.getItem(ENDPOINT_STORAGE_KEY);
-if (!savedEndpoint || savedEndpoint === PREVIOUS_GATEWAY_ENDPOINT) {
+if (!savedEndpoint || PREVIOUS_GATEWAY_ENDPOINTS.includes(savedEndpoint)) {
   elements.endpoint.value = CURRENT_GATEWAY_ENDPOINT;
   localStorage.setItem(ENDPOINT_STORAGE_KEY, CURRENT_GATEWAY_ENDPOINT);
 } else {
@@ -577,19 +683,22 @@ if ("serviceWorker" in navigator) {
 
 logEvent("终端已就绪，当前处于只读安全状态");
 elements["camera-source"].addEventListener("change", () => {
+  videoRequested = false;
   videoSession.close();
-  externalCamera.key=null;
+  externalCamera.key = null;
   externalCamera.setActive(usesExternalCamera());
-  elements["robot-video"].alt=usesExternalCamera() ? "外置摄像头实时画面" : "树莓派摄像头实时画面";
+  elements["robot-video"].alt = usesExternalCamera() ? "外置摄像头实时画面" : "树莓派摄像头实时画面";
   if (!usesExternalCamera()) {
-    elements["robot-video"].hidden=false;
-    elements["video-status"].textContent="等待树莓派视频";
-    if (transport) videoSession.request();
+    elements["robot-video"].hidden = false;
+    elements["video-status"].textContent = "等待树莓派视频";
+    if (state.connection === ConnectionStatus.ONLINE) {
+      updateVideoAvailability(robotVideoReady, robotCameraError);
+    }
   }
   render();
 });
 if (new URLSearchParams(location.search).get("camera") === "external") {
-  elements["camera-source"].value="external";
+  elements["camera-source"].value = "external";
   elements["camera-source"].dispatchEvent(new Event("change"));
 }
 render();

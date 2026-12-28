@@ -24,7 +24,7 @@
     <div class="connection-bar">
       <label class="endpoint-field">
         <span>树莓派地址</span>
-        <input id="endpoint" value="ws://10.183.95.9:8765/ws" spellcheck="false">
+        <input id="endpoint" value="ws://192.168.126.9:8765/ws" spellcheck="false">
       </label>
       <label class="token-field">
         <span>访问令牌</span>
@@ -89,6 +89,19 @@
     </section>
 
     <aside class="control-column">
+  <section class="station-strip" aria-label="车头航向与基站定位">
+    <div class="compass-dial" aria-hidden="true"><span id="heading-arrow" hidden>▲</span></div>
+    <div><strong>车头相对航向 <span id="heading-value">—</span></strong>
+      <small id="compass-status">等待连接</small></div>
+    <div><strong>UWB 基站</strong> <span id="station-reading">等待连接</span>
+      <code id="station-frame">—</code></div>
+    <div><strong id="home-status">等待初始化</strong>
+      <small id="home-guidance">在基站附近停车，车头正对基站，再初始化。</small></div>
+    <div class="home-controls">
+      <button type="button" class="button button-outline" id="home-init" disabled>一键初始化</button>
+      <button type="button" class="button button-primary" id="home-start" disabled>返回基站</button>
+    </div>
+  </section>
       <div class="operation-column">
       <section class="card mode-card">
         <div class="section-title">
@@ -153,6 +166,14 @@
         <p class="control-hint">按住方向才移动，松开立即停车。支持 W/A/S/D，空格键紧急停车。</p>
       </section>
 
+      <dialog id="placement-dialog" class="safety-dialog" aria-labelledby="placement-title">
+        <h2 id="placement-title">确认小车摆放位置</h2>
+        <img src="./icons/placement.png" alt="小车摆放示意图">
+        <form method="dialog" class="dialog-actions">
+          <button class="button" value="cancel" autofocus>取消</button>
+          <button class="button button-primary" value="confirm">确认并开始初始化</button>
+        </form>
+      </dialog>
       <dialog id="estop-reset-dialog" class="safety-dialog">
         <form method="dialog">
           <h2>解除紧急停车？</h2>

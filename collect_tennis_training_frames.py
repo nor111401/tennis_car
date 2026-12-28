@@ -9,7 +9,8 @@ from pathlib import Path
 import time
 
 import cv2
-from picamera2 import Picamera2
+
+from camera_profile import capture_frame, configure_camera, open_csi_camera
 
 
 def center_crop_square(image):
@@ -69,17 +70,12 @@ def main():
         encoding="utf-8",
     )
 
-    camera = Picamera2()
-    camera.configure(
-        camera.create_video_configuration(
-            main={"size": (640, 480), "format": "RGB888"},
-            controls={"FrameRate": 30, "Sharpness": 1.5},
-        )
-    )
+    camera = open_csi_camera()
     interval = 1.0 / args.fps
     saved = 0
 
     try:
+        configure_camera(camera)
         camera.start()
         time.sleep(2.0)
         print(f"COLLECTION START mode={args.mode} folder={output_folder}")
@@ -87,7 +83,7 @@ def main():
         next_capture = start_time
 
         while time.monotonic() - start_time < args.duration:
-            frame_bgr = camera.capture_array()
+            frame_bgr = capture_frame(camera)
             now = time.monotonic()
             if now < next_capture:
                 continue
@@ -106,7 +102,7 @@ def main():
             if saved % 25 == 0:
                 print(f"COLLECTED {saved}")
     finally:
-        camera.stop()
+        camera.close()
 
     metadata["saved_frames"] = saved
     metadata_path.write_text(
